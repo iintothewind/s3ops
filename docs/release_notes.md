@@ -1,0 +1,34 @@
+# s3ops — Release notes
+
+Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
+
+## v0.1.0 — 2026-12-07
+
+First release of s3ops, a desktop client for Amazon S3 and S3-compatible storage modeled on S3 Browser.
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.1.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc, X11 / Wayland) | `s3ops-v0.1.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icon; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.1.0-macos-aarch64.zip`: `s3ops.app` |
+| macOS 12+ Intel | `s3ops-v0.1.0-macos-x86_64.zip`: `s3ops.app` (last release with an Intel build) |
+
+### Features
+
+- **Accounts**: Amazon S3 and S3-compatible endpoints (custom endpoint, path-style addressing, TLS on/off, Transfer Acceleration); add, edit, remove, switch (Ctrl/Cmd+Alt+1..9), test connection. Keys live in the OS credential store or are encrypted with a master password; they are never written to disk in plaintext.
+- **Buckets**: bucket list with automatic region detection; read-only bucket properties (versioning, encryption, public access block, policy status, tags, CORS, lifecycle, website, logging), each field loaded independently.
+- **Files**: paged listing that stays responsive on prefixes with millions of keys; sortable columns, page filter, recursive search with `*` / `?` wildcards; object properties and raw headers; web URLs with public-access check and presigned URLs.
+- **Uploads**: files and folders (menu or drag and drop), parallel files, multipart uploads with parallel parts, optional Transfer Acceleration, abort on cancel.
+- **Downloads**: files and whole folders, parallel files, multi-range downloads, resume after pause, crash or restart; a download restarts from zero when the object changed on the server.
+- **Transfer queue**: pause / resume / cancel / retry per task and for all tasks, speed and ETA, bandwidth limits, automatic retries with backoff; Overwrite / Skip / Rename prompt when the target exists, with "Apply to all".
+- **Options**: every transfer, network and listing setting is configurable (Tools → Options) and applies to transfers started afterwards.
+- **Event log**: in-app log of failed requests and transfer state changes, also written to a daily log file (last 14 days kept).
+
+### Known limitations
+
+- Uploads do not resume across restarts; an interrupted upload starts again from zero.
+- Bucket create/delete, bucket configuration changes, ACL/policy editing and object versions are not supported.
+- Multipart uploads to `rclone serve s3` fail because of an rclone bug (rclone/rclone#10474); AWS and other S3-compatible servers are not affected.
+- The binaries are not code-signed: Windows SmartScreen and macOS Gatekeeper warn on first start (macOS: after the first blocked start, allow it in System Settings → Privacy & Security → Open Anyway).

@@ -1,5 +1,6 @@
 # Release packages per OS (NFR-4). Runs only when a `v*` tag is pushed (`git tag v0.1.0 &&
-# git push origin v0.1.0`): builds every package and publishes a GitHub Release with them.
+# git push origin v0.1.0`): builds every package and publishes a GitHub Release with them; the
+# release text is the tag's section of docs/release_notes.md (required).
 #
 #   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
 #   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
@@ -17,8 +18,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Release text = the tag's section of docs/release_notes.md; checked first so a missing
+  # section fails in seconds, before any build.
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract release notes
+        run: |
+          awk -v tag="${{ github.ref_name }}" '
+            /^## / { if (found) exit; found = ($2 == tag); next }
+            found
+          ' docs/release_notes.md > notes.md
+          if ! grep -q . notes.md; then
+            echo "::error::docs/release_notes.md has no '## ${{ github.ref_name }}' section"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
+
   package:
     name: package (${{ matrix.name }})
+    needs: notes
     strategy:
       fail-fast: false
       matrix:
@@ -94,9 +117,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: s3ops-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --generate-notes --title "s3ops ${{ github.ref_name }}"
+        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --notes-file notes.md --title "s3ops ${{ github.ref_name }}"
