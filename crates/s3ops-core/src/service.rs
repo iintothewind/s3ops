@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::config::{Account, SecretRef, Settings};
 use crate::events::{Command, Event, ReqId};
-use crate::s3::S3Session;
+use crate::s3::{Matcher, S3Session};
 use crate::secrets::{Credentials, load_credentials};
 use crate::{CoreError, Result};
 
@@ -136,27 +136,82 @@ impl Dispatcher {
                 prefix,
                 start_token,
                 page_size,
-            } => {
-                let Some(session) = self.session.clone() else {
-                    self.emitter.emit(Event::Page {
+            } => self.request(
+                req_id,
+                |e| Event::Page { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let result = s.list_page(&bucket, &prefix, start_token, page_size).await;
+                    emitter.emit(Event::Page {
                         req_id,
-                        result: Err("no active account".into()),
+                        result: result.map_err(|e| e.to_string()),
                     });
-                    return;
-                };
-                let token = self.register(req_id);
-                let (emitter, cancels) = (self.emitter.clone(), self.cancels.clone());
-                tokio::spawn(async move {
-                    tokio::select! {
-                        biased;
-                        () = token.cancelled() => {}
-                        result = session.list_page(&bucket, &prefix, start_token, page_size) => {
-                            emitter.emit(Event::Page { req_id, result: result.map_err(|e| e.to_string()) });
-                        }
+                },
+            ),
+            Command::Search {
+                req_id,
+                bucket,
+                prefix,
+                pattern,
+            } => self.request(
+                req_id,
+                |e| Event::Search { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let matcher = match Matcher::new(&pattern) {
+                        Ok(m) => m,
+                        Err(e) => return emitter.emit(Event::Search { req_id, result: Err(e) }),
+                    };
+                    let max_results = s.settings().general.search_max_results as usize;
+                    let chunks = |chunk| {
+                        emitter.emit(Event::Search {
+                            req_id,
+                            result: Ok(chunk),
+                        })
+                    };
+                    if let Err(e) = s.search(&bucket, &prefix, &matcher, max_results, chunks).await {
+                        emitter.emit(Event::Search {
+                            req_id,
+                            result: Err(e.to_string()),
+                        });
                     }
-                    cancels.lock().expect("cancel registry poisoned").remove(&req_id);
-                });
-            }
+                },
+            ),
+            Command::BucketProps { req_id, bucket } => self.request(
+                req_id,
+                |e| Event::BucketProps { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let result = s.bucket_props(&bucket).await.map_err(|e| e.to_string());
+                    emitter.emit(Event::BucketProps { req_id, result });
+                },
+            ),
+            Command::HeadObject { req_id, bucket, key } => self.request(
+                req_id,
+                |e| Event::ObjectHead { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let result = s.head_object(&bucket, &key).await.map_err(|e| e.to_string());
+                    emitter.emit(Event::ObjectHead { req_id, result });
+                },
+            ),
+            Command::WebUrls { req_id, bucket, keys } => self.request(
+                req_id,
+                |e| Event::WebUrls { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let result = s.web_urls(&bucket, keys).await.map_err(|e| e.to_string());
+                    emitter.emit(Event::WebUrls { req_id, result });
+                },
+            ),
+            Command::Presign {
+                req_id,
+                bucket,
+                key,
+                expires_s,
+            } => self.request(
+                req_id,
+                |e| Event::Presigned { req_id, result: Err(e) },
+                move |s, emitter| async move {
+                    let result = s.presign_get(&bucket, &key, expires_s).await.map_err(|e| e.to_string());
+                    emitter.emit(Event::Presigned { req_id, result });
+                },
+            ),
             Command::CancelRequest { req_id } => {
                 if let Some(token) = self.cancels.lock().expect("cancel registry poisoned").remove(&req_id) {
                     token.cancel();
@@ -233,13 +288,32 @@ impl Dispatcher {
         self.emitter.emit(Event::AccountReady { account_id });
     }
 
-    fn register(&self, req_id: ReqId) -> CancellationToken {
+    /// Runs a cancellable request against the active session. Without one, `missing` builds the
+    /// error event.
+    fn request<F, Fut>(&self, req_id: ReqId, missing: impl FnOnce(String) -> Event, run: F)
+    where
+        F: FnOnce(Arc<S3Session>, Emitter) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Some(session) = self.session.clone() else {
+            self.emitter.emit(missing("no active account".into()));
+            return;
+        };
         let token = CancellationToken::new();
         self.cancels
             .lock()
             .expect("cancel registry poisoned")
             .insert(req_id, token.clone());
-        token
+        let cancels = self.cancels.clone();
+        let work = run(session, self.emitter.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => {}
+                () = work => {}
+            }
+            cancels.lock().expect("cancel registry poisoned").remove(&req_id);
+        });
     }
 }
 

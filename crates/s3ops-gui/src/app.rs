@@ -3,14 +3,18 @@
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
 use s3ops_core::config::{Account, Config, ConfigStore};
 use s3ops_core::events::{Command, Event, ReqId};
+use s3ops_core::format::human_size;
 use s3ops_core::platform::secret_backend_available;
 use s3ops_core::redact::SecretString;
-use s3ops_core::s3::{BucketInfo, parent_prefix, parse_location};
+use s3ops_core::s3::{BucketInfo, ObjectHead, parent_prefix, parse_location};
 use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
 use s3ops_core::service::CoreHandle;
 use uuid::Uuid;
 
-use crate::dialogs::{ConfirmDelete, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock, UnlockAction};
+use crate::dialogs::{
+    BucketPropsDialog, ConfirmDelete, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock, UnlockAction,
+    WebUrlRow, WebUrlsAction, WebUrlsDialog,
+};
 use crate::file_table::{FileTable, RowKind};
 use crate::listing::PagedListing;
 
@@ -47,12 +51,53 @@ struct Dialogs {
     edit: Option<EditAccount>,
     unlock: Option<Unlock>,
     delete: Option<ConfirmDelete>,
+    bucket_props: Option<BucketPropsDialog>,
+    web_urls: Option<WebUrlsDialog>,
 }
 
 impl Dialogs {
     fn any_open(&self) -> bool {
-        self.manage.is_some() || self.edit.is_some() || self.unlock.is_some() || self.delete.is_some()
+        self.manage.is_some()
+            || self.edit.is_some()
+            || self.unlock.is_some()
+            || self.delete.is_some()
+            || self.bucket_props.is_some()
+            || self.web_urls.is_some()
     }
+}
+
+/// Search box state (FIL-4): mode A filters the page, mode B searches recursively.
+#[derive(Default)]
+struct Search {
+    text: String,
+    recursive: bool,
+    focus: bool,
+    /// Recursive results replace the page while `Some`.
+    results: Option<SearchResults>,
+}
+
+struct SearchResults {
+    req_id: ReqId,
+    prefix: String,
+    objects: Vec<s3ops_core::s3::ObjectInfo>,
+    scanned: u64,
+    running: bool,
+    limit_reached: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockTab {
+    Properties,
+    Headers,
+}
+
+/// Bottom dock with object details of the single selected file (FIL-6).
+struct Dock {
+    tab: DockTab,
+    key: Option<String>,
+    req_id: Option<ReqId>,
+    result: Option<Result<ObjectHead, String>>,
 }
 
 pub struct App {
@@ -71,6 +116,8 @@ pub struct App {
     path_text: String,
     next_req: ReqId,
     dialogs: Dialogs,
+    search: Search,
+    dock: Dock,
     message: Option<String>,
 }
 
@@ -99,6 +146,13 @@ impl App {
             path_text: String::new(),
             next_req: 1,
             dialogs: Dialogs::default(),
+            search: Search::default(),
+            dock: Dock {
+                tab: DockTab::Properties,
+                key: None,
+                req_id: None,
+                result: None,
+            },
             message,
         };
         if let Some(id) = app.config.last_account().map(|a| a.id) {
@@ -155,6 +209,7 @@ impl App {
 
     fn reset_view(&mut self) {
         self.cancel_listing();
+        self.end_search();
         self.listing = None;
         self.buckets.clear();
         self.buckets_error = None;
@@ -307,6 +362,7 @@ impl App {
 
     fn navigate(&mut self, bucket: String, prefix: String) {
         self.cancel_listing();
+        self.end_search();
         self.path_text = format!("{bucket}/{prefix}");
         let mut listing = PagedListing::new(bucket, prefix, self.config.settings.general.list_page_size);
         let req_id = self.req_id();
@@ -336,10 +392,124 @@ impl App {
     }
 
     fn sync_table(&mut self) {
-        match &self.listing {
-            Some(l) => self.table.set_page(&l.prefix, l.page()),
-            None => self.table.set_page("", None),
+        match (&self.search.results, &self.listing) {
+            (Some(r), _) => self.table.set_search_results(&r.prefix, &r.objects),
+            (None, Some(l)) => self.table.set_page(&l.prefix, l.page()),
+            (None, None) => self.table.set_page("", None),
         }
+        let filter = if self.search.recursive {
+            ""
+        } else {
+            self.search.text.as_str()
+        };
+        self.table.set_filter(filter);
+    }
+
+    // --- search (FIL-4) ------------------------------------------------------------------------
+
+    fn start_search(&mut self) {
+        let Some(l) = &self.listing else { return };
+        let (bucket, prefix) = (l.bucket.clone(), l.prefix.clone());
+        self.end_search();
+        let req_id = self.req_id();
+        self.core.send(Command::Search {
+            req_id,
+            bucket,
+            prefix: prefix.clone(),
+            pattern: self.search.text.clone(),
+        });
+        self.search.results = Some(SearchResults {
+            req_id,
+            prefix,
+            objects: Vec::new(),
+            scanned: 0,
+            running: true,
+            limit_reached: false,
+            error: None,
+        });
+        self.sync_table();
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(r) = self.search.results.as_mut().filter(|r| r.running) {
+            r.running = false;
+            self.core.send(Command::CancelRequest { req_id: r.req_id });
+        }
+    }
+
+    /// Leaves search results and shows the page again.
+    fn end_search(&mut self) {
+        self.cancel_search();
+        if self.search.results.take().is_some() {
+            self.sync_table();
+        }
+    }
+
+    // --- object details (FIL-6), bucket properties (BKT-2), web URLs (FIL-5) ------------------
+
+    /// Loads HeadObject when the single selected file changes; cancels the previous request.
+    fn sync_dock(&mut self) {
+        let key = self.table.single_file().map(str::to_owned);
+        if key == self.dock.key {
+            return;
+        }
+        if let Some(req_id) = self.dock.req_id.take() {
+            self.core.send(Command::CancelRequest { req_id });
+        }
+        self.dock.result = None;
+        self.dock.key = key.clone();
+        if let (Some(key), Some(l)) = (key, &self.listing) {
+            let bucket = l.bucket.clone();
+            let req_id = self.req_id();
+            self.dock.req_id = Some(req_id);
+            self.core.send(Command::HeadObject { req_id, bucket, key });
+        }
+    }
+
+    fn open_bucket_props(&mut self) {
+        let Some(bucket) = self.listing.as_ref().map(|l| l.bucket.clone()) else {
+            self.message = Some("Select a bucket first.".into());
+            return;
+        };
+        let created = self.buckets.iter().find(|b| b.name == bucket).and_then(|b| b.created);
+        let req_id = self.req_id();
+        self.core.send(Command::BucketProps {
+            req_id,
+            bucket: bucket.clone(),
+        });
+        self.dialogs.bucket_props = Some(BucketPropsDialog {
+            req_id,
+            bucket,
+            created,
+            result: None,
+        });
+    }
+
+    fn open_web_urls(&mut self) {
+        let keys = self.table.selected_files();
+        let Some(bucket) = self
+            .listing
+            .as_ref()
+            .map(|l| l.bucket.clone())
+            .filter(|_| !keys.is_empty())
+        else {
+            self.message = Some("Select one or more files first.".into());
+            return;
+        };
+        let req_id = self.req_id();
+        let count = keys.len();
+        self.core.send(Command::WebUrls {
+            req_id,
+            bucket: bucket.clone(),
+            keys,
+        });
+        self.dialogs.web_urls = Some(WebUrlsDialog {
+            req_id,
+            bucket,
+            count,
+            rows: None,
+            expires_s: self.config.settings.general.presign_expiry_s,
+        });
     }
 
     fn open(&mut self, row: RowKind) {
@@ -390,8 +560,59 @@ impl App {
                     }
                 }
                 Event::Page { req_id, result } => {
-                    if self.listing.as_mut().is_some_and(|l| l.on_page(req_id, result)) {
+                    if self.listing.as_mut().is_some_and(|l| l.on_page(req_id, result)) && self.search.results.is_none()
+                    {
                         self.sync_table();
+                    }
+                }
+                Event::Search { req_id, result } => {
+                    let Some(r) = self.search.results.as_mut().filter(|r| r.req_id == req_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(chunk) => {
+                            r.objects.extend(chunk.matches);
+                            r.scanned = chunk.scanned;
+                            r.running = !chunk.done;
+                            r.limit_reached = chunk.limit_reached;
+                        }
+                        Err(e) => {
+                            r.running = false;
+                            r.error = Some(e);
+                        }
+                    }
+                    self.sync_table();
+                }
+                Event::BucketProps { req_id, result } => {
+                    if let Some(d) = self.dialogs.bucket_props.as_mut().filter(|d| d.req_id == req_id) {
+                        d.result = Some(result);
+                    }
+                }
+                Event::ObjectHead { req_id, result } => {
+                    if self.dock.req_id == Some(req_id) {
+                        self.dock.req_id = None;
+                        self.dock.result = Some(result);
+                    }
+                }
+                Event::WebUrls { req_id, result } => {
+                    if let Some(d) = self.dialogs.web_urls.as_mut().filter(|d| d.req_id == req_id) {
+                        d.rows = Some(result.map(|urls| {
+                            urls.into_iter()
+                                .map(|info| WebUrlRow {
+                                    info,
+                                    presign_req: None,
+                                    presigned: None,
+                                })
+                                .collect()
+                        }));
+                    }
+                }
+                Event::Presigned { req_id, result } => {
+                    if let Some(Some(Ok(rows))) = self.dialogs.web_urls.as_mut().map(|d| &mut d.rows)
+                        && let Some(row) = rows.iter_mut().find(|r| r.presign_req == Some(req_id))
+                    {
+                        row.presign_req = None;
+                        row.presigned = Some(result);
                     }
                 }
                 Event::ConnectionTested { req_id, result } => {
@@ -431,6 +652,15 @@ impl App {
         if consume(shortcut(Modifiers::NONE, Key::F5)) {
             self.refresh_buckets();
             self.refresh_listing();
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::P)) {
+            self.open_bucket_props();
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::U)) {
+            self.open_web_urls();
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::F)) {
+            self.search.focus = true;
         }
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -497,6 +727,36 @@ impl App {
                     .clicked()
                 {
                     self.refresh_buckets();
+                }
+                let props = ui.ctx().format_shortcut(&shortcut(Modifiers::COMMAND, Key::P));
+                if ui
+                    .add_enabled(
+                        self.listing.is_some(),
+                        egui::Button::new("Properties…").shortcut_text(props),
+                    )
+                    .clicked()
+                {
+                    self.open_bucket_props();
+                }
+            });
+            ui.menu_button("Files", |ui| {
+                let fmt = |s| ui.ctx().format_shortcut(&s);
+                let (urls, find) = (
+                    fmt(shortcut(Modifiers::COMMAND, Key::U)),
+                    fmt(shortcut(Modifiers::COMMAND, Key::F)),
+                );
+                let has_files = !self.table.selected_files().is_empty();
+                if ui
+                    .add_enabled(has_files, egui::Button::new("Generate Web URLs…").shortcut_text(urls))
+                    .clicked()
+                {
+                    self.open_web_urls();
+                }
+                if ui
+                    .add_enabled(self.listing.is_some(), egui::Button::new("Search…").shortcut_text(find))
+                    .clicked()
+                {
+                    self.search.focus = true;
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -587,12 +847,33 @@ impl App {
                 }
             }
         });
+        if self.listing.is_some() {
+            self.search_bar(ui);
+        }
         ui.separator();
 
         egui::Panel::bottom("file_footer").show(ui, |ui| {
             let mut goto = None;
             let mut refresh = false;
-            if let Some(l) = &self.listing {
+            if let Some(r) = &self.search.results {
+                ui.horizontal(|ui| {
+                    if r.running {
+                        ui.spinner();
+                    }
+                    let (files, bytes) = self.table.totals();
+                    ui.label(format!(
+                        "{files} matches ({}), {} keys scanned",
+                        human_size(bytes),
+                        r.scanned
+                    ));
+                    if r.limit_reached {
+                        ui.label(RichText::new("Result limit reached — refine the pattern").color(ERROR));
+                    }
+                    if let Some(e) = &r.error {
+                        ui.label(RichText::new(e).color(ERROR));
+                    }
+                });
+            } else if let Some(l) = &self.listing {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(l.has_prev(), egui::Button::new("◀ Prev")).clicked() {
                         goto = Some(l.current() - 1);
@@ -621,7 +902,8 @@ impl App {
                     refresh = true;
                 }
                 ui.separator();
-                if let Some(e) = self.listing.as_ref().and_then(|l| l.error()) {
+                if self.search.results.is_some() {
+                } else if let Some(e) = self.listing.as_ref().and_then(|l| l.error()) {
                     ui.label(RichText::new(e).color(ERROR));
                 } else if self.listing.is_some() {
                     ui.label(self.table.summary());
@@ -643,6 +925,90 @@ impl App {
             if let Some(row) = self.table.ui(ui) {
                 self.open(row);
             }
+        });
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            let hint = if self.search.recursive {
+                "*.mp4, name, or path/with/slash — Enter to search"
+            } else {
+                "filter this page"
+            };
+            let response = ui.add(
+                TextEdit::singleline(&mut self.search.text)
+                    .hint_text(hint)
+                    .desired_width(320.0),
+            );
+            if std::mem::take(&mut self.search.focus) {
+                response.request_focus();
+            }
+            let mut changed = response.changed();
+            changed |= ui
+                .radio_value(&mut self.search.recursive, false, "Filter page")
+                .on_hover_text("Instant, case-insensitive; current page only")
+                .changed();
+            changed |= ui
+                .radio_value(&mut self.search.recursive, true, "Recursive")
+                .on_hover_text("Lists every key below the current folder")
+                .changed();
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if self.search.recursive {
+                let running = self.search.results.as_ref().is_some_and(|r| r.running);
+                if (ui.add_enabled(!running, egui::Button::new("Search")).clicked() || enter)
+                    && !self.search.text.trim().is_empty()
+                {
+                    self.start_search();
+                }
+                if running && ui.button("Cancel").clicked() {
+                    self.cancel_search();
+                }
+            }
+            if self.search.results.is_some() && ui.button("✕ Close results").clicked() {
+                self.end_search();
+            }
+            if changed && self.search.results.is_none() {
+                self.sync_table();
+            }
+        });
+    }
+
+    fn dock(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.dock.tab, DockTab::Properties, "Properties");
+            ui.selectable_value(&mut self.dock.tab, DockTab::Headers, "Headers");
+        });
+        ui.separator();
+        let Some(key) = self.dock.key.clone() else {
+            ui.weak("Select a single file to see its details.");
+            return;
+        };
+        let rows = match &self.dock.result {
+            None => {
+                ui.spinner();
+                return;
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(e).color(ERROR));
+                return;
+            }
+            Some(Ok(head)) => match self.dock.tab {
+                DockTab::Properties => head.properties(&key),
+                DockTab::Headers => head.headers.clone(),
+            },
+        };
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("dock_grid")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in &rows {
+                        ui.strong(name);
+                        ui.label(RichText::new(value).monospace());
+                        ui.end_row();
+                    }
+                });
         });
     }
 
@@ -724,6 +1090,37 @@ impl App {
                 None => {}
             }
         }
+        if let Some(props) = &self.dialogs.bucket_props
+            && props.ui(ctx)
+        {
+            let req_id = props.req_id;
+            self.dialogs.bucket_props = None;
+            self.core.send(Command::CancelRequest { req_id });
+        }
+        if let Some(urls) = self.dialogs.web_urls.as_mut() {
+            match urls.ui(ctx) {
+                Some(WebUrlsAction::Presign { index, key, expires_s }) => {
+                    let bucket = urls.bucket.clone();
+                    self.next_req += 1;
+                    let req_id = self.next_req;
+                    if let Some(Ok(rows)) = urls.rows.as_mut() {
+                        rows[index].presign_req = Some(req_id);
+                    }
+                    self.core.send(Command::Presign {
+                        req_id,
+                        bucket,
+                        key,
+                        expires_s,
+                    });
+                }
+                Some(WebUrlsAction::Close) => {
+                    let req_id = urls.req_id;
+                    self.dialogs.web_urls = None;
+                    self.core.send(Command::CancelRequest { req_id });
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -735,6 +1132,11 @@ impl eframe::App for App {
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menus(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("dock")
+            .resizable(true)
+            .default_size(200.0)
+            .min_size(160.0)
+            .show(ui, |ui| self.dock(ui));
         egui::Panel::left("bucket_tree")
             .resizable(true)
             .default_size(240.0)
@@ -742,6 +1144,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.bucket_tree(ui));
         egui::CentralPanel::default().show(ui, |ui| self.file_pane(ui));
 
+        self.sync_dock();
         self.dialogs(&ctx);
     }
 }

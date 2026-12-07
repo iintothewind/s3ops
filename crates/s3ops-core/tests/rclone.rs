@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use s3ops_core::config::{Account, AccountKind, SecretRef, Settings};
 use s3ops_core::events::{Command, Event};
-use s3ops_core::s3::{Page, S3Session};
+use s3ops_core::s3::{Matcher, Page, PropValue, S3Session, SearchChunk, UrlStatus};
 use s3ops_core::secrets::{Credentials, seal};
 use s3ops_core::service::CoreHandle;
 
@@ -263,6 +263,96 @@ fn cancelled_request_emits_nothing() {
         Event::ConnectionTested { req_id: 4, result } => assert_eq!(result, Ok(1)),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+fn seed_search(root: &Path) {
+    let bucket = root.join("s");
+    for key in [
+        "root/a/clip01.mp4",
+        "root/b/c/clip02.MP4",
+        "root/b/notes.txt",
+        "root/x.mp4.txt",
+        "other/clip03.mp4",
+    ] {
+        touch(&bucket.join(key));
+    }
+    // More than one ListObjectsV2 call's worth of keys.
+    for i in 0..1500 {
+        touch(&bucket.join("root/many").join(format!("f{i:04}.dat")));
+    }
+}
+
+fn run_search(s: &S3Session, pattern: &str, max: usize) -> Vec<SearchChunk> {
+    let matcher = Matcher::new(pattern).unwrap();
+    let mut chunks = Vec::new();
+    runtime()
+        .block_on(s.search("s", "root/", &matcher, max, |c| chunks.push(c)))
+        .unwrap();
+    chunks
+}
+
+fn matched(chunks: &[SearchChunk]) -> Vec<String> {
+    chunks
+        .iter()
+        .flat_map(|c| c.matches.iter().map(|o| o.key.clone()))
+        .collect()
+}
+
+#[test]
+fn searches_recursively_with_globs_substrings_and_limit() {
+    let Some(server) = serve(seed_search) else { return };
+    let s = session(&server);
+
+    let chunks = run_search(&s, "*.mp4", 10_000);
+    assert_eq!(matched(&chunks), ["root/a/clip01.mp4", "root/b/c/clip02.MP4"]);
+    assert!(chunks.len() >= 2, "results stream per listing call");
+    let last = chunks.last().unwrap();
+    assert!(last.done && !last.limit_reached);
+    assert_eq!(last.scanned, 1504);
+    assert!(chunks[..chunks.len() - 1].iter().all(|c| !c.done));
+
+    assert_eq!(matched(&run_search(&s, "NOTES", 10_000)), ["root/b/notes.txt"]);
+    assert_eq!(matched(&run_search(&s, "b/c/", 10_000)), ["root/b/c/clip02.MP4"]);
+
+    let limited = run_search(&s, "f0", 3);
+    assert_eq!(matched(&limited).len(), 3);
+    assert!(limited.last().unwrap().limit_reached && limited.last().unwrap().done);
+}
+
+#[test]
+fn object_head_urls_presign_and_props() {
+    let Some(server) = serve(|root| {
+        let dir = root.join("s").join("a b");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("视频 1.txt"), b"hello s3ops").unwrap();
+    }) else {
+        return;
+    };
+    let s = session(&server);
+    let rt = runtime();
+    let key = "a b/视频 1.txt";
+
+    let head = rt.block_on(s.head_object("s", key)).unwrap();
+    assert!(head.headers.iter().any(|(k, v)| k == "content-length" && v == "11"));
+    let props = head.properties(key);
+    assert!(props.contains(&("Size".into(), "11 bytes (11 bytes)".into())));
+    assert!(rt.block_on(s.head_object("s", "missing")).is_err());
+
+    let urls = rt.block_on(s.web_urls("s", vec![key.into()])).unwrap();
+    assert_eq!(
+        urls[0].url,
+        format!("http://127.0.0.1:{}/s/a%20b/%E8%A7%86%E9%A2%91%201.txt", server.port)
+    );
+    assert_ne!(urls[0].status, UrlStatus::Public, "anonymous access must be refused");
+
+    let presigned = rt.block_on(s.presign_get("s", key, 600)).unwrap();
+    let body = rt.block_on(async { reqwest::get(&presigned).await.unwrap().bytes().await.unwrap() });
+    assert_eq!(&body[..], b"hello s3ops");
+
+    // rclone implements few bucket configuration calls; every row must still be present.
+    let rows = rt.block_on(s.bucket_props("s")).unwrap();
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows[0], ("Region".into(), PropValue::Value("us-east-1".into())));
 }
 
 fn next_event(core: &CoreHandle) -> Event {

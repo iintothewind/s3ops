@@ -176,7 +176,7 @@ struct PagedListing {
 - Next = request with `tokens[current + 1]`; Prev = cached page, or re-request with the stored token if evicted.
 - Cancellation: one `tokio_util::sync::CancellationToken` per `req_id`; navigating away sends `CancelRequest`.
 - Rendering: `egui_extras::TableBuilder::body().rows(row_height, n, …)` builds only visible rows, keeping frame time < 50 ms. Column-click sorting and mode-A filtering are in-memory on the current page.
-- Recursive search (mode B): `ListObjectsV2` without delimiter under the prefix. Matcher = case-insensitive substring unless the pattern contains `*` or `?`, then `globset::GlobBuilder::new(p).case_insensitive(true)` matched against the key's file name. A `SearchChunk` is emitted per page with `scanned` / matched counts; the search stops at `general.search_max_results` matches with the "Result limit reached — refine the pattern" message.
+- Recursive search (mode B): `ListObjectsV2` without delimiter under the prefix. Matcher = case-insensitive substring unless the pattern contains `*` or `?`, then `globset::GlobBuilder::new(p).case_insensitive(true)`. A pattern without `/` is matched against the key's file name; a pattern containing `/` is matched against the key relative to the search prefix. Folder markers (keys ending in `/`) are skipped. A `SearchChunk` is emitted per page with `scanned` / matched counts; the search stops at `general.search_max_results` matches with the "Result limit reached — refine the pattern" message.
 - Folder downloads (FIL-3) reuse the no-delimiter paged listing in the background, enqueuing tasks per page.
 
 ## 7. Bucket properties (BKT-2)
@@ -194,6 +194,7 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 - Key encoded with `percent-encoding`, keeping `/` unencoded.
 - Virtual-host: `https://<bucket>.s3.<region>.amazonaws.com/<key>`; path-style: `<scheme>://<endpoint>/<bucket>/<key>`.
 - Public check: anonymous `reqwest::Client::head`, timeout 10 s, concurrency 8; 200 → Public, 403 → Not public, other → error text.
+- Object details (FIL-6): HeadObject is presigned and sent with `reqwest`, so the Headers tab shows the raw response headers; the Properties tab is parsed from them (missing `x-amz-storage-class` = `STANDARD`, `x-amz-meta-*` = user metadata).
 - Presign: `client.get_object().bucket(b).key(k).presigned(PresigningConfig::expires_in(d))`, default `general.presign_expiry_s`, max 604800 s.
 
 ## 9. Transfer engine (TRF-1..TRF-10)

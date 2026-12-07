@@ -4,11 +4,14 @@
 use eframe::egui::{self, Color32, ComboBox, Id, Modal, RichText, TextEdit};
 use s3ops_core::config::{AWS_ENDPOINT, Account, AccountKind, Config, DEFAULT_REGION, SecretRef};
 use s3ops_core::events::ReqId;
+use s3ops_core::format::local_time;
+use s3ops_core::s3::{MAX_PRESIGN_SECS, PropValue, UrlInfo, UrlStatus};
 use s3ops_core::secrets::Credentials;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
+const OK: Color32 = Color32::from_rgb(60, 170, 80);
 
 fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
@@ -329,7 +332,7 @@ impl EditAccount {
                 }
                 match &self.test_result {
                     Some(Ok(text)) => {
-                        ui.label(RichText::new(text).color(Color32::from_rgb(60, 170, 80)));
+                        ui.label(RichText::new(text).color(OK));
                     }
                     Some(Err(text)) => {
                         ui.label(RichText::new(text).color(ERROR));
@@ -441,5 +444,178 @@ impl ConfirmDelete {
             });
         });
         answer
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// Bucket Properties (BKT-2).
+pub struct BucketPropsDialog {
+    pub req_id: ReqId,
+    pub bucket: String,
+    pub created: Option<i64>,
+    pub result: Option<Result<Vec<(String, PropValue)>, String>>,
+}
+
+impl BucketPropsDialog {
+    /// Returns true when closed.
+    pub fn ui(&self, ctx: &egui::Context) -> bool {
+        let mut close = false;
+        Modal::new(Id::unique("bucket_props")).show(ctx, |ui| {
+            ui.set_width(760.0);
+            ui.heading(format!("Bucket Properties — {}", self.bucket));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                egui::Grid::new("bucket_props_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Name");
+                        ui.label(&self.bucket);
+                        ui.end_row();
+                        ui.strong("Creation date");
+                        ui.label(self.created.map(local_time).unwrap_or_default());
+                        ui.end_row();
+                        match &self.result {
+                            None => {
+                                ui.spinner();
+                                ui.label("Loading…");
+                                ui.end_row();
+                            }
+                            Some(Err(e)) => {
+                                ui.strong("Error");
+                                ui.label(RichText::new(e).color(ERROR));
+                                ui.end_row();
+                            }
+                            Some(Ok(rows)) => {
+                                for (label, value) in rows {
+                                    ui.strong(label);
+                                    match value {
+                                        PropValue::Value(v) => {
+                                            ui.add(egui::Label::new(RichText::new(v).monospace()).wrap())
+                                        }
+                                        PropValue::NotConfigured => ui.weak("Not configured"),
+                                        PropValue::Denied => ui.label(RichText::new("Access denied").color(ERROR)),
+                                        PropValue::Error(e) => {
+                                            ui.add(egui::Label::new(RichText::new(e).color(ERROR)).wrap())
+                                        }
+                                    };
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        close
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+pub struct WebUrlRow {
+    pub info: UrlInfo,
+    pub presign_req: Option<ReqId>,
+    pub presigned: Option<Result<String, String>>,
+}
+
+/// Web URLs (FIL-5).
+pub struct WebUrlsDialog {
+    pub req_id: ReqId,
+    pub bucket: String,
+    pub count: usize,
+    pub rows: Option<Result<Vec<WebUrlRow>, String>>,
+    pub expires_s: u32,
+}
+
+pub enum WebUrlsAction {
+    Presign { index: usize, key: String, expires_s: u32 },
+    Close,
+}
+
+impl WebUrlsDialog {
+    pub fn ui(&mut self, ctx: &egui::Context) -> Option<WebUrlsAction> {
+        let mut action = None;
+        Modal::new(Id::unique("web_urls")).show(ctx, |ui| {
+            ui.set_width(820.0);
+            ui.heading(format!("Web URLs — {} object(s)", self.count));
+            ui.add_space(4.0);
+            match &self.rows {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking public access…");
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(ERROR));
+                }
+                Some(Ok(rows)) => {
+                    ui.horizontal(|ui| {
+                        ui.label("Presigned URL expiry (seconds):");
+                        ui.add(egui::DragValue::new(&mut self.expires_s).range(1..=MAX_PRESIGN_SECS));
+                        ui.weak("max 604800 (7 days)");
+                    });
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        for (index, row) in rows.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.strong(&row.info.key);
+                                match &row.info.status {
+                                    UrlStatus::Public => ui.label(RichText::new("Public").color(OK)),
+                                    UrlStatus::NotPublic => ui.label("Not public"),
+                                    UrlStatus::Error(e) => {
+                                        ui.label(RichText::new(format!("Check failed: {e}")).color(ERROR))
+                                    }
+                                };
+                                if row.info.status != UrlStatus::Public {
+                                    if row.presign_req.is_some() {
+                                        ui.spinner();
+                                    } else if let Some(Err(e)) = &row.presigned {
+                                        ui.label(RichText::new(e).color(ERROR));
+                                    } else if row.presigned.is_none() && ui.button("Presign").clicked() {
+                                        action = Some(WebUrlsAction::Presign {
+                                            index,
+                                            key: row.info.key.clone(),
+                                            expires_s: self.expires_s,
+                                        });
+                                    }
+                                }
+                            });
+                            let url = match &row.presigned {
+                                Some(Ok(url)) => url.as_str(),
+                                _ => row.info.url.as_str(),
+                            };
+                            ui.add(egui::Label::new(RichText::new(url).monospace()).wrap());
+                            ui.separator();
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if let Some(Ok(rows)) = &self.rows
+                    && ui.button("Copy all").clicked()
+                {
+                    let text = rows
+                        .iter()
+                        .map(|r| match &r.presigned {
+                            Some(Ok(url)) => url.clone(),
+                            _ => r.info.url.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
+                }
+                if ui.button("Close").clicked() {
+                    action = Some(WebUrlsAction::Close);
+                }
+            });
+        });
+        action
     }
 }

@@ -1,9 +1,15 @@
-//! S3 access: client factory, bucket region resolution, listing.
+//! S3 access: client factory, bucket region resolution, listing, search, properties, URLs.
 
 mod keys;
+mod object;
+mod props;
+mod search;
 mod session;
 
 pub use keys::{child_name, parent_prefix, parse_location};
+pub use object::{MAX_PRESIGN_SECS, ObjectHead, UrlInfo, UrlStatus, encode_key, public_url};
+pub use props::PropValue;
+pub use search::{Matcher, SearchChunk};
 pub use session::{S3Session, endpoint_url};
 
 /// One bucket from ListBuckets.

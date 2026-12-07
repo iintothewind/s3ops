@@ -26,16 +26,24 @@ pub struct S3Session {
     creds: Credentials,
     clients: Mutex<HashMap<(String, bool), Client>>,
     regions: Mutex<HashMap<String, String>>,
+    /// Plain HTTP for presigned and anonymous requests (FIL-5, FIL-6).
+    pub(super) http: reqwest::Client,
 }
 
 impl S3Session {
     pub fn new(account: Account, settings: Settings, creds: Credentials) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(settings.network.connect_timeout_s.into()))
+            .read_timeout(Duration::from_secs(settings.network.read_timeout_s.into()))
+            .build()
+            .expect("the rustls TLS backend initializes");
         Self {
             account,
             settings,
             creds,
             clients: Mutex::default(),
             regions: Mutex::default(),
+            http,
         }
     }
 
@@ -43,7 +51,11 @@ impl S3Session {
         &self.account
     }
 
-    fn client(&self, region: &str, accelerate: bool) -> Client {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(super) fn client(&self, region: &str, accelerate: bool) -> Client {
         let mut clients = self.clients.lock().expect("client cache poisoned");
         clients
             .entry((region.to_owned(), accelerate))
@@ -201,12 +213,7 @@ async fn fill_page(
                 .iter()
                 // A zero-byte "folder marker" equal to the prefix is the folder itself.
                 .filter(|o| o.key().is_some_and(|k| k != prefix))
-                .map(|o| ObjectInfo {
-                    key: o.key().unwrap_or_default().to_owned(),
-                    size: o.size().unwrap_or(0).max(0) as u64,
-                    last_modified: o.last_modified().map(|d| d.secs()),
-                    storage_class: o.storage_class().map(|c| c.as_str().to_owned()),
-                }),
+                .map(object_info),
         );
         token = if out.is_truncated() == Some(true) {
             out.next_continuation_token().map(str::to_owned)
@@ -217,6 +224,15 @@ async fn fill_page(
             page.next_token = token;
             return Ok(page);
         }
+    }
+}
+
+pub(super) fn object_info(o: &aws_sdk_s3::types::Object) -> ObjectInfo {
+    ObjectInfo {
+        key: o.key().unwrap_or_default().to_owned(),
+        size: o.size().unwrap_or(0).max(0) as u64,
+        last_modified: o.last_modified().map(|d| d.secs()),
+        storage_class: o.storage_class().map(|c| c.as_str().to_owned()),
     }
 }
 
@@ -253,7 +269,19 @@ fn redirect_region<E>(err: &SdkError<E>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn s3_error<E>(err: SdkError<E>) -> CoreError
+/// Error chains can embed whole response bodies (e.g. an unparseable XML document); keep the
+/// first line, at most 300 characters.
+fn shorten(text: String) -> String {
+    const MAX: usize = 300;
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None if line.len() < text.len() => format!("{line}…"),
+        None => text,
+    }
+}
+
+pub(super) fn s3_error<E>(err: SdkError<E>) -> CoreError
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {
@@ -264,7 +292,7 @@ where
         },
         None => CoreError::S3 {
             code: None,
-            message: DisplayErrorContext(&err).to_string(),
+            message: shorten(DisplayErrorContext(&err).to_string()),
         },
     }
 }
@@ -272,6 +300,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_errors_are_shortened() {
+        assert_eq!(shorten("short".into()), "short");
+        assert_eq!(shorten("first\nsecond".into()), "first…");
+        let long = "界".repeat(400);
+        assert_eq!(shorten(long).chars().count(), 301);
+    }
 
     #[test]
     fn location_constraints() {

@@ -3,7 +3,7 @@
 //! `S3OPS_TEST_ACCESS_KEY`, `S3OPS_TEST_SECRET_KEY`, `S3OPS_TEST_BUCKET`, `S3OPS_TEST_REGION`.
 
 use s3ops_core::config::{Account, AccountKind, DEFAULT_REGION, Settings};
-use s3ops_core::s3::S3Session;
+use s3ops_core::s3::{Matcher, PropValue, S3Session, UrlStatus};
 use s3ops_core::secrets::Credentials;
 
 fn env(name: &str) -> String {
@@ -41,6 +41,42 @@ fn live_list_buckets_and_pages_across_regions() {
         let p2 = rt.block_on(s.list_page(&bucket, "", Some(token), 100)).unwrap();
         assert!(p2.folders.iter().all(|f| !p1.folders.contains(f)));
     }
+
+    // Bucket properties: every row is present; region is the real one.
+    let props = rt.block_on(s.bucket_props(&bucket)).unwrap();
+    assert_eq!(props.len(), 11);
+    assert_eq!(props[0].1, PropValue::Value(env("S3OPS_TEST_REGION")));
+    for (label, value) in &props {
+        assert!(!matches!(value, PropValue::Error(_)), "{label}: {value:?}");
+    }
+
+    // First object found by a recursive search drives head, URL and presign checks.
+    let mut found = None;
+    let matcher = Matcher::new("*").unwrap();
+    rt.block_on(s.search(&bucket, "", &matcher, 1, |c| {
+        found = found.take().or_else(|| c.matches.first().cloned())
+    }))
+    .unwrap();
+    let object = found.expect("bucket has at least one object");
+
+    let head = rt.block_on(s.head_object(&bucket, &object.key)).unwrap();
+    let length = object.size.to_string();
+    assert!(head.headers.iter().any(|(k, v)| k == "content-length" && *v == length));
+
+    let urls = rt.block_on(s.web_urls(&bucket, vec![object.key.clone()])).unwrap();
+    assert!(urls[0].url.starts_with(&format!(
+        "https://{bucket}.s3.{}.amazonaws.com/",
+        env("S3OPS_TEST_REGION")
+    )));
+    assert!(
+        matches!(urls[0].status, UrlStatus::Public | UrlStatus::NotPublic),
+        "{:?}",
+        urls[0]
+    );
+
+    let presigned = rt.block_on(s.presign_get(&bucket, &object.key, 300)).unwrap();
+    let body = rt.block_on(async { reqwest::get(&presigned).await.unwrap().bytes().await.unwrap() });
+    assert_eq!(body.len() as u64, object.size);
 
     // Descend into the first folder.
     if let Some(folder) = p1.folders.first() {

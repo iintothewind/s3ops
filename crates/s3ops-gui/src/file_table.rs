@@ -1,11 +1,12 @@
-//! File list of the current page (FIL-1): `..`, folders, files; sortable columns; selection.
+//! File list (FIL-1): `..`, folders, files of the current page, or recursive search results
+//! (FIL-4). Sortable columns, page filter, selection.
 
 use std::collections::BTreeSet;
 
 use eframe::egui::{self, Align, Button, Layout, Modifiers, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
 use s3ops_core::format::{file_type, human_size, local_time};
-use s3ops_core::s3::{Page, child_name};
+use s3ops_core::s3::{ObjectInfo, Page, child_name};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -17,12 +18,57 @@ pub enum RowKind {
 struct Row {
     kind: RowKind,
     name: String,
+    /// Lower-cased name for the page filter.
+    needle: String,
     size: u64,
     size_text: String,
     type_text: String,
     modified: Option<i64>,
     modified_text: String,
     class: String,
+}
+
+impl Row {
+    fn parent() -> Self {
+        Self::plain(RowKind::Parent, "..".into(), String::new())
+    }
+
+    fn folder(prefix: &str, folder: &str) -> Self {
+        Self::plain(
+            RowKind::Folder(folder.to_owned()),
+            child_name(prefix, folder).to_owned(),
+            "Folder".into(),
+        )
+    }
+
+    fn plain(kind: RowKind, name: String, type_text: String) -> Self {
+        Self {
+            kind,
+            needle: name.to_lowercase(),
+            name,
+            size: 0,
+            size_text: String::new(),
+            type_text,
+            modified: None,
+            modified_text: String::new(),
+            class: String::new(),
+        }
+    }
+
+    /// `name` is the file name in a listing, the path below the prefix in search results.
+    fn file(object: &ObjectInfo, name: String) -> Self {
+        Self {
+            kind: RowKind::File(object.key.clone()),
+            needle: name.to_lowercase(),
+            size: object.size,
+            size_text: human_size(object.size),
+            type_text: file_type(&name),
+            modified: object.last_modified,
+            modified_text: object.last_modified.map(local_time).unwrap_or_default(),
+            class: object.storage_class.clone().unwrap_or_default(),
+            name,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +91,9 @@ const COLUMNS: [(SortColumn, &str); 5] = [
 #[derive(Default)]
 pub struct FileTable {
     rows: Vec<Row>,
+    /// Indices into `rows` that pass the filter, in display order.
+    visible: Vec<usize>,
+    filter: String,
     sort: Option<(SortColumn, bool)>,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -54,54 +103,65 @@ pub struct FileTable {
 }
 
 impl FileTable {
-    /// Rebuilds rows for `page` (display strings are computed once per page, not per frame).
+    /// Rows for a listing page (display strings are computed once per page, not per frame).
     pub fn set_page(&mut self, prefix: &str, page: Option<&Page>) {
         self.rows.clear();
+        if !prefix.is_empty() {
+            self.rows.push(Row::parent());
+        }
+        if let Some(page) = page {
+            self.rows.extend(page.folders.iter().map(|f| Row::folder(prefix, f)));
+            self.rows.extend(
+                page.objects
+                    .iter()
+                    .map(|o| Row::file(o, child_name(prefix, &o.key).to_owned())),
+            );
+        }
+        self.rebuild();
+    }
+
+    /// Rows for recursive search results; names are paths below `prefix`.
+    pub fn set_search_results(&mut self, prefix: &str, objects: &[ObjectInfo]) {
+        self.rows.clear();
+        self.rows.extend(objects.iter().map(|o| {
+            let name = o.key.strip_prefix(prefix).unwrap_or(&o.key).to_owned();
+            Row::file(o, name)
+        }));
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
         self.selected.clear();
         self.anchor = None;
-        (self.files, self.folders, self.bytes) = (0, 0, 0);
-        if !prefix.is_empty() {
-            self.rows.push(Row {
-                kind: RowKind::Parent,
-                name: "..".into(),
-                size: 0,
-                size_text: String::new(),
-                type_text: String::new(),
-                modified: None,
-                modified_text: String::new(),
-                class: String::new(),
-            });
-        }
-        let Some(page) = page else { return };
-        for folder in &page.folders {
-            self.rows.push(Row {
-                kind: RowKind::Folder(folder.clone()),
-                name: child_name(prefix, folder).to_owned(),
-                size: 0,
-                size_text: String::new(),
-                type_text: "Folder".into(),
-                modified: None,
-                modified_text: String::new(),
-                class: String::new(),
-            });
-        }
-        for object in &page.objects {
-            let name = child_name(prefix, &object.key).to_owned();
-            self.rows.push(Row {
-                kind: RowKind::File(object.key.clone()),
-                size: object.size,
-                size_text: human_size(object.size),
-                type_text: file_type(&name),
-                modified: object.last_modified,
-                modified_text: object.last_modified.map(local_time).unwrap_or_default(),
-                class: object.storage_class.clone().unwrap_or_default(),
-                name,
-            });
-            self.bytes += object.size;
-        }
-        self.folders = page.folders.len();
-        self.files = page.objects.len();
+        self.folders = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Folder(_)))
+            .count();
+        self.files = self.rows.iter().filter(|r| matches!(r.kind, RowKind::File(_))).count();
+        self.bytes = self.rows.iter().map(|r| r.size).sum();
         self.apply_sort();
+    }
+
+    /// Case-insensitive substring filter over names (FIL-4 mode A); `..` always stays.
+    pub fn set_filter(&mut self, filter: &str) {
+        let filter = filter.trim().to_lowercase();
+        if filter != self.filter {
+            self.filter = filter;
+            self.selected.clear();
+            self.anchor = None;
+            self.update_visible();
+        }
+    }
+
+    fn update_visible(&mut self) {
+        let filter = &self.filter;
+        self.visible = (0..self.rows.len())
+            .filter(|&i| {
+                let r = &self.rows[i];
+                filter.is_empty() || r.kind == RowKind::Parent || r.needle.contains(filter.as_str())
+            })
+            .collect();
     }
 
     /// `N files (X) and M folders on this page`.
@@ -114,14 +174,45 @@ impl FileTable {
         )
     }
 
+    /// Files and size of all rows (search results).
+    pub fn totals(&self) -> (usize, u64) {
+        (self.files, self.bytes)
+    }
+
     pub fn select_all(&mut self) {
-        let first = usize::from(self.rows.first().is_some_and(|r| r.kind == RowKind::Parent));
-        self.selected = (first..self.rows.len()).collect();
+        self.selected = self
+            .visible
+            .iter()
+            .copied()
+            .filter(|&i| self.rows[i].kind != RowKind::Parent)
+            .collect();
     }
 
     /// Row that Enter opens: the last clicked one.
     pub fn focused(&self) -> Option<RowKind> {
         self.anchor.and_then(|i| self.rows.get(i)).map(|r| r.kind.clone())
+    }
+
+    /// Key of the only selected row when it is a file (drives the Properties dock, FIL-6).
+    pub fn single_file(&self) -> Option<&str> {
+        match (self.selected.len(), self.selected.first()) {
+            (1, Some(&i)) => match &self.rows[i].kind {
+                RowKind::File(key) => Some(key),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Keys of all selected files.
+    pub fn selected_files(&self) -> Vec<String> {
+        self.selected
+            .iter()
+            .filter_map(|&i| match &self.rows[i].kind {
+                RowKind::File(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn apply_sort(&mut self) {
@@ -133,7 +224,7 @@ impl FileTable {
         };
         self.rows.sort_by(|a, b| {
             let by_column = match column {
-                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortColumn::Name => a.needle.cmp(&b.needle),
                 SortColumn::Size => a.size.cmp(&b.size),
                 SortColumn::Type => a.type_text.cmp(&b.type_text),
                 SortColumn::Modified => a.modified.cmp(&b.modified),
@@ -145,12 +236,17 @@ impl FileTable {
                 .then(by_column)
                 .then_with(|| a.name.cmp(&b.name))
         });
+        self.update_visible();
     }
 
     fn click(&mut self, index: usize, modifiers: Modifiers) {
         if modifiers.shift {
             let from = self.anchor.unwrap_or(index);
-            self.selected = (from.min(index)..=from.max(index)).collect();
+            let (lo, hi) = (
+                self.position(from).min(self.position(index)),
+                self.position(from).max(self.position(index)),
+            );
+            self.selected = self.visible[lo..=hi].iter().copied().collect();
         } else if modifiers.command {
             if !self.selected.remove(&index) {
                 self.selected.insert(index);
@@ -160,6 +256,11 @@ impl FileTable {
             self.selected = BTreeSet::from([index]);
             self.anchor = Some(index);
         }
+    }
+
+    /// Display position of row `index` (rows hidden by the filter are never clicked).
+    fn position(&self, index: usize) -> usize {
+        self.visible.iter().position(|&i| i == index).unwrap_or(0)
     }
 
     /// Draws the table; returns the row to open (double click).
@@ -198,8 +299,8 @@ impl FileTable {
                 }
             })
             .body(|body| {
-                body.rows(row_height, self.rows.len(), |mut row| {
-                    let index = row.index();
+                body.rows(row_height, self.visible.len(), |mut row| {
+                    let index = self.visible[row.index()];
                     let r = &self.rows[index];
                     row.set_selected(self.selected.contains(&index));
                     let icon = match r.kind {
@@ -245,5 +346,53 @@ impl FileTable {
             self.click(index, modifiers);
         }
         opened
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(key: &str, size: u64) -> ObjectInfo {
+        ObjectInfo {
+            key: key.into(),
+            size,
+            last_modified: None,
+            storage_class: None,
+        }
+    }
+
+    fn names(t: &FileTable) -> Vec<&str> {
+        t.visible.iter().map(|&i| t.rows[i].name.as_str()).collect()
+    }
+
+    #[test]
+    fn filter_keeps_parent_and_matches_case_insensitively() {
+        let mut t = FileTable::default();
+        let page = Page {
+            folders: vec!["p/Video/".into()],
+            objects: vec![object("p/clip.MP4", 1), object("p/notes.txt", 2)],
+            next_token: None,
+        };
+        t.set_page("p/", Some(&page));
+        t.set_filter("mp4");
+        assert_eq!(names(&t), ["..", "clip.MP4"]);
+        t.set_filter("VID");
+        assert_eq!(names(&t), ["..", "Video"]);
+        t.set_filter("");
+        assert_eq!(names(&t).len(), 4);
+    }
+
+    #[test]
+    fn search_rows_show_relative_paths_and_selection_lists_files() {
+        let mut t = FileTable::default();
+        t.set_search_results("p/", &[object("p/b/x.mp4", 5), object("p/a.mp4", 7)]);
+        assert_eq!(names(&t), ["a.mp4", "b/x.mp4"]);
+        assert_eq!(t.totals(), (2, 12));
+        t.select_all();
+        assert_eq!(t.selected_files(), ["p/a.mp4", "p/b/x.mp4"]);
+        assert_eq!(t.single_file(), None);
+        t.click(t.visible[1], Modifiers::NONE);
+        assert_eq!(t.single_file(), Some("p/b/x.mp4"));
     }
 }
