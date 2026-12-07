@@ -74,9 +74,14 @@ jobs:
         run: |
           # Pinned: the [package.metadata.bundle] schema changes between releases.
           cargo install cargo-bundle --version 0.12.0 --locked
-          (cd crates/s3ops-gui && cargo bundle --release --bin s3ops --target ${{ matrix.target }})
-          app="$(find target/${{ matrix.target }}/release/bundle/osx -maxdepth 1 -name '*.app' | head -1)"
-          test -n "$app"
+          # No --bin: with it cargo-bundle reads [package.metadata.bundle.bin.s3ops] instead of
+          # [package.metadata.bundle]; the package has a single binary anyway.
+          (cd crates/s3ops-gui && cargo bundle --release --target ${{ matrix.target }})
+          app="target/${{ matrix.target }}/release/bundle/osx/s3ops.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "12.0"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "dev.s3ops.s3ops"
+          test -n "$(plutil -extract CFBundleIconFile raw "$plist")"
           mkdir -p dist
           ditto -c -k --keepParent "$app" "dist/$PACKAGE.zip"
 
