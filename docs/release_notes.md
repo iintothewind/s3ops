@@ -2,6 +2,21 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.2.3 — 2026-12-07
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.2.3-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.2.3-linux-x86_64.tar.gz`: binary, `.desktop` entry, icons; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.2.3-macos-aarch64.zip`: `s3ops.app` |
+
+### Fixed
+
+- Linux: the s3ops icon was missing from the application menu and file manager when another app had already created a user icon cache. `install.sh` now rebuilds the icon cache and the menu database, and installs icons in all standard sizes (16–512 px).
+- Linux: s3ops is listed once in the application menu (Network) instead of possibly twice.
+
 ## v0.2.2 — 2026-12-07
 
 ### Downloads

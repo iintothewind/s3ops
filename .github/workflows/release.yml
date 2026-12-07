@@ -3,7 +3,7 @@
 # release text is the tag's section of docs/release_notes.md (required).
 #
 #   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
-#   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
+#   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, icons/, install.sh
 #   macOS    s3ops-<ver>-macos-aarch64.zip    s3ops.app (macOS 12+, Apple silicon)
 name: Release
 
@@ -95,7 +95,7 @@ jobs:
           test "$(printf '%s\n2.17\n' "$need" | sort -V | tail -1)" = "2.17"
           mkdir -p "stage/$PACKAGE" dist
           cp target/${{ matrix.target }}/release/s3ops packaging/linux/s3ops.desktop packaging/linux/install.sh "stage/$PACKAGE/"
-          cp assets/icon.png "stage/$PACKAGE/s3ops.png"
+          cp -r assets/linux "stage/$PACKAGE/icons"
           tar -C stage -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
 
       - name: Package (macOS)
