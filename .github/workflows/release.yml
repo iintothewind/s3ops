@@ -1,5 +1,5 @@
 # Release packages per OS (NFR-4). Runs only when a `v*` tag is pushed (`git tag v0.1.0 &&
-# git push origin v0.1.0`): builds every package and creates a draft GitHub Release.
+# git push origin v0.1.0`): builds every package and publishes a GitHub Release with them.
 #
 #   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
 #   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
@@ -96,7 +96,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Draft release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --draft --generate-notes --title "s3ops ${{ github.ref_name }}"
+        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --generate-notes --title "s3ops ${{ github.ref_name }}"

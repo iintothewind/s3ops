@@ -317,7 +317,7 @@ Paths (`platform::AppPaths::resolve`): if the environment variable `S3OPS_HOME` 
 | Linux | `~/.config/s3ops` |
 | macOS | `~/Library/Application Support/dev.s3ops.s3ops` |
 
-Packaging (`.github/workflows/release.yml`, the only GitHub workflow; it runs only when a `v*` tag is pushed, builds every package and creates a draft GitHub Release):
+Packaging (`.github/workflows/release.yml`, the only GitHub workflow; it runs only when a `v*` tag is pushed, builds every package and publishes a GitHub Release with them):
 
 | OS | Package | Notes |
 |---|---|---|
