@@ -1,0 +1,29 @@
+# Rust build output (Cargo.lock is committed: binary crate)
+/target/
+**/*.rs.bk
+
+# Debug / crash artifacts
+*.pdb
+*.dmp
+*.profraw
+*.profdata
+
+# Local runtime data from manual runs and tests
+*.s3ops-part
+transfers.db*
+s3ops-test-*/
+
+# Secrets / local env
+.env
+.env.*
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

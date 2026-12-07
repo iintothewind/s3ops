@@ -1,0 +1,364 @@
+# s3ops — Design
+
+Requirement IDs refer to [requirements.md](requirements.md).
+
+## 1. Tech stack
+
+Crate versions are pinned to the latest stable at implementation time and recorded in `Cargo.lock`, not here.
+
+| Area | Crates | Notes |
+|---|---|---|
+| GUI | `eframe`, `egui`, `egui_extras` | `TableBuilder` for virtualized rows; drag-and-drop via `RawInput::dropped_files` (FIL-2) |
+| Native dialogs | `rfd` | `xdg-portal` feature on Linux (no GTK build dependency) |
+| Async runtime | `tokio` (multi-thread), `tokio-util` | Runtime owned by core on its own threads; `CancellationToken` |
+| S3 | `aws-config`, `aws-sdk-s3` | SigV4, presigning, `accelerate(true)`, `force_path_style`, `endpoint_url` |
+| Anonymous HTTP | `reqwest` | Public-URL HEAD check (FIL-5) |
+| Secrets | `keyring`, `argon2`, `chacha20poly1305`, `zeroize` | Native backends: Windows Credential Manager, macOS Keychain, Linux Secret Service (D-Bus) |
+| Bandwidth limiting | `governor` | Token bucket; one limiter per direction shared by all transfers |
+| Journal | `rusqlite` (`bundled`) | Transfer journal (TRF-6) |
+| Config | `serde`, `toml`, `directories` | |
+| Logging | `tracing`, `tracing-appender` | LOG-1 |
+| Misc | `thiserror`, `anyhow`, `uuid`, `humansize`, `globset`, `percent-encoding`, `mime_guess`, `futures`, `crossbeam-channel` | |
+
+If the Linux Secret Service is unavailable at runtime, the Edit Account dialog disables "OS credential store" and forces master-password mode with an explanatory note (ACC-6).
+
+## 2. Workspace layout
+
+```
+s3ops/
+├── Cargo.toml                  # workspace, profiles (§10b)
+├── scripts/
+│   ├── reclaim.ps1             # Windows disk hygiene (§10b)
+│   └── reclaim.sh              # Linux / macOS disk hygiene
+├── crates/
+│   ├── s3ops-core/             # lib, no UI deps
+│   │   └── src/
+│   │       ├── config.rs       # accounts, settings (SET-1)
+│   │       ├── secrets.rs      # keyring + master password (ACC-6)
+│   │       ├── s3/             # client factory, region cache, list/search, bucket props, url
+│   │       ├── transfer/       # queue, upload, download, journal
+│   │       ├── events.rs       # Command / Event enums
+│   │       └── platform.rs     # cfg-gated OS specifics (§10a)
+│   └── s3ops-gui/              # bin `s3ops`
+│       └── src/
+│           ├── app.rs          # eframe::App
+│           ├── views/          # bucket_tree, file_table, path_bar, tasks, properties, event_log
+│           └── dialogs/        # accounts, edit_account, bucket_props, web_urls, options, conflict, unlock
+└── docs/
+```
+
+## 3. Threading & messaging
+
+The GUI thread never awaits I/O (NFR-1). It talks to core through a `CoreHandle`:
+
+- `CoreHandle::send(Command)` → `tokio::sync::mpsc::UnboundedSender<Command>`.
+- Core emits `Event` over `crossbeam_channel`; the GUI drains it at the start of each frame.
+- After sending events, core invokes a repaint callback `Box<dyn Fn() + Send + Sync>` that wraps `egui::Context::request_repaint()`, so core has no egui dependency.
+
+```mermaid
+flowchart LR
+  subgraph GUI["GUI thread (eframe)"]
+    App["App::update()"]
+  end
+  subgraph Core["Core (tokio runtime threads)"]
+    Disp["Dispatcher"]
+    S3["S3 service: list / search / props / urls"]
+    TM["TransferManager"]
+    J[("transfers.db")]
+  end
+  App -- "Command (mpsc)" --> Disp
+  Disp --> S3
+  Disp --> TM
+  TM --> J
+  S3 -- "Event (crossbeam)" --> App
+  TM -- "Event (crossbeam)" --> App
+  S3 -. "repaint callback" .-> App
+  TM -. "repaint callback" .-> App
+```
+
+```rust
+enum Command {
+    ListBuckets { account: AccountId },
+    ListPage { req_id: u64, bucket: String, prefix: String, start_token: Option<String>, page_size: u32 },
+    Search { req_id: u64, bucket: String, prefix: String, pattern: String },
+    CancelRequest { req_id: u64 },
+    BucketProps { bucket: String },
+    HeadObject { bucket: String, key: String },
+    WebUrls { bucket: String, keys: Vec<String> },
+    Presign { bucket: String, key: String, expiry: Duration },
+    EnqueueUploads { bucket: String, prefix: String, local_paths: Vec<PathBuf> },
+    EnqueueDownloads { bucket: String, keys_or_prefixes: Vec<String>, target_dir: PathBuf },
+    TaskCtl { task_id: TaskId, action: TaskAction },      // Pause | Resume | Cancel | Retry
+    TaskCtlAll { action: TaskAllAction },                 // StartAll | StopAll | CancelAll | ClearCompleted
+    ResolveConflict { batch_id: u64, choice: ConflictChoice, apply_all: bool },
+    SwitchAccount { account_id: AccountId },
+    UpdateSettings(Settings),
+}
+
+enum Event {
+    Buckets(Result<Vec<BucketInfo>, CoreError>),
+    Page { req_id: u64, folders: Vec<String>, objects: Vec<ObjectInfo>, next_token: Option<String> },
+    SearchChunk { req_id: u64, matches: Vec<ObjectInfo>, scanned: u64, done: bool },
+    BucketProps { bucket: String, props: BucketProps },
+    ObjectHead { bucket: String, key: String, head: ObjectHead },
+    WebUrls(Vec<UrlInfo>),
+    TaskAdded(TaskInfo),
+    TaskProgress { task_id: TaskId, bytes_done: u64, speed: f64 },
+    TaskState { task_id: TaskId, state: TaskState, error: Option<String> },
+    ConflictPrompt { batch_id: u64, path: String },
+    Log(LogLine),
+    NeedMasterPassword { account_id: AccountId },
+}
+```
+
+Each listing/search request carries a `req_id`; the GUI drops events whose `req_id` no longer matches the current view (stale responses).
+
+## 4. Account & secret model (ACC-1..ACC-6, SET-1)
+
+`config.toml` lives in `ProjectDirs::config_dir()` (§10a; Windows `%APPDATA%\s3ops\s3ops\config\config.toml`). SET-1 settings are stored in the same file under `[upload]`, `[download]`, `[network]`, `[general]` using the exact SET-1 keys.
+
+```toml
+last_account = "6f1c…"          # ACC-4
+
+[upload]
+concurrent_files = 4
+# … all SET-1 keys
+
+[[accounts]]
+id = "6f1c…"                    # uuid
+name = "AWS prod"
+kind = "amazon_s3"              # | "s3_compatible"
+endpoint = "s3.amazonaws.com"
+region = "us-east-1"
+use_tls = true
+path_style = false
+accelerate = false
+secret_storage = "keyring"      # | "master"
+# master mode only (base64):
+# enc_access_key = "…"
+# enc_secret = "…"
+# salt = "…"
+# nonce = "…"
+```
+
+- **Keyring mode** (default): service `s3ops`, user `<account uuid>`, value JSON `{"access_key": …, "secret_key": …}`.
+- **Master mode**: Argon2id (m = 64 MiB, t = 3, p = 1) → 32-byte key → XChaCha20-Poly1305. The password is held in `Zeroizing<String>` for the session; core emits `NeedMasterPassword` on first use (Unlock dialog). A wrong password causes an AEAD failure → "Wrong password" prompt again.
+- Switching storage mode in Edit Account migrates the secret and deletes the old copy. Remove account (ACC-3) deletes the keyring entry / encrypted fields.
+- Config saves are atomic: write `config.toml.tmp`, then rename over `config.toml`.
+- Test connection (ACC-5) builds a temporary client from the unsaved dialog values and runs ListBuckets.
+
+## 5. S3 client & regions (BKT-1, BKT-3)
+
+- One `aws_sdk_s3::Client` per `(account, region, accelerate)`, cached in a `HashMap`; cache cleared on account edit or `SwitchAccount`.
+- Credentials: `aws_sdk_s3::config::Credentials::new(ak, sk, None, None, "s3ops")`. The env / profile credential chain is never consulted.
+- Bucket region: `GetBucketLocation` (empty → `us-east-1`, `EU` → `eu-west-1`), cached per bucket. On `PermanentRedirect` / 301 read the `x-amz-bucket-region` header, update the cache and retry once.
+- S3 Compatible accounts: `endpoint_url = "<scheme>://<endpoint>"`, `force_path_style(path_style)`, region from the account.
+- Timeouts from `network.connect_timeout_s` / `network.read_timeout_s`; SDK retries disabled (§9 retry).
+
+## 6. Listing & search (FIL-1, FIL-4, FIL-7, NFR-8)
+
+GUI state per open prefix:
+
+```rust
+struct PagedListing {
+    bucket: String,
+    prefix: String,
+    page_size: u32,                    // general.list_page_size
+    pages: VecDeque<(usize, Page)>,    // page index → content, ≤ 20 entries (NFR-8)
+    tokens: Vec<Option<String>>,       // start token of page i; tokens[0] = None
+    current: usize,
+    has_more: bool,
+}
+```
+
+- `Command::ListPage` → core loops `ListObjectsV2(delimiter = "/", max-keys = min(1000, remaining), continuation_token)` until `page_size` entries (folders + files) are collected or the listing ends, then emits one `Event::Page { next_token }`. If `next_token` is `Some`, it is pushed as `tokens[current + 1]` and `has_more = true`.
+- Next = request with `tokens[current + 1]`; Prev = cached page, or re-request with the stored token if evicted.
+- Cancellation: one `tokio_util::sync::CancellationToken` per `req_id`; navigating away sends `CancelRequest`.
+- Rendering: `egui_extras::TableBuilder::body().rows(row_height, n, …)` builds only visible rows, keeping frame time < 50 ms. Column-click sorting and mode-A filtering are in-memory on the current page.
+- Recursive search (mode B): `ListObjectsV2` without delimiter under the prefix. Matcher = case-insensitive substring unless the pattern contains `*` or `?`, then `globset::GlobBuilder::new(p).case_insensitive(true)` matched against the key's file name. A `SearchChunk` is emitted per page with `scanned` / matched counts; the search stops at `general.search_max_results` matches with the "Result limit reached — refine the pattern" message.
+- Folder downloads (FIL-3) reuse the no-delimiter paged listing in the background, enqueuing tasks per page.
+
+## 7. Bucket properties (BKT-2)
+
+All GET calls run concurrently via `futures::future::join_all`: `GetBucketLocation`, `GetBucketVersioning`, `GetBucketAccelerateConfiguration`, `GetBucketEncryption`, `GetPublicAccessBlock`, `GetBucketPolicyStatus`, `GetBucketTagging`, `GetBucketCors`, `GetBucketLifecycleConfiguration`, `GetBucketWebsite`, `GetBucketLogging`; creation date comes from ListBuckets.
+
+```rust
+enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
+```
+
+`NoSuch*Configuration` / `NoSuchTagSet` / `NoSuchPublicAccessBlockConfiguration` → `NotConfigured`; `AccessDenied` → `Denied`; anything else → `Error`. One field failing never fails the dialog.
+
+## 8. Web URLs (FIL-5)
+
+- Key encoded with `percent-encoding`, keeping `/` unencoded.
+- Virtual-host: `https://<bucket>.s3.<region>.amazonaws.com/<key>`; path-style: `<scheme>://<endpoint>/<bucket>/<key>`.
+- Public check: anonymous `reqwest::Client::head`, timeout 10 s, concurrency 8; 200 → Public, 403 → Not public, other → error text.
+- Presign: `client.get_object().bucket(b).key(k).presigned(PresigningConfig::expires_in(d))`, default `general.presign_expiry_s`, max 604800 s.
+
+## 9. Transfer engine (TRF-1..TRF-10)
+
+### Queue
+
+- A `TransferManager` tokio task owns all task state. Two FIFO queues (upload, download), each gated by a `Semaphore` sized `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4).
+- Per-file inner `Semaphore` sized `upload.parts_per_file` / `download.ranges_per_file`.
+- Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1).
+- Bandwidth: one `governor` limiter per direction when `network.*_limit_kibps > 0`, shared by all transfers.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Queued
+  Queued --> Running: slot free
+  Running --> Completed
+  Running --> Failed: retries exhausted
+  Running --> Paused: Pause / app exit
+  Running --> Cancelled: Cancel
+  Queued --> Paused: Pause
+  Queued --> Cancelled: Cancel
+  Paused --> Queued: Resume
+  Failed --> Queued: Retry
+  Paused --> Cancelled: Cancel
+  Completed --> [*]
+  Cancelled --> [*]
+```
+
+### Upload (FIL-2, TRF-2, TRF-3, TRF-10)
+
+- size < `upload.multipart_threshold_mib` → `PutObject` with `ByteStream::from_path`.
+- Otherwise `CreateMultipartUpload`; part size = max(`upload.part_size_mib`, ceil(size / 10000) rounded up to MiB); each part read via `ByteStream::read_from().path(p).offset(o).length(Length::Exact(n))`; `UploadPart` concurrently; `CompleteMultipartUpload` with parts sorted by number.
+- Content-Type from `mime_guess`.
+- Acceleration: effective flag = account `accelerate` if set, else `upload.use_acceleration`. When on, the bucket's `GetBucketAccelerateConfiguration` status (cached) must be `Enabled` to use an `accelerate(true)` client; otherwise warn in Event log and use the normal client.
+- Pause / Cancel → cancel in-flight parts and `AbortMultipartUpload`; Resume restarts from zero.
+- Existing key detected with `HeadObject` before start → TRF-9 conflict prompt.
+
+### Download (FIL-3, TRF-4, TRF-5, TRF-6, TRF-9)
+
+1. `HeadObject` → size + ETag.
+2. Temp file `<target>.s3ops-part`, pre-allocated with `File::set_len(size)`.
+3. size ≥ `download.multithread_threshold_mib` → chunks of `download.chunk_size_mib`; otherwise a single chunk.
+4. Each chunk: `GetObject` with `range = bytes=a-b` and `if_match = etag`; body written with `platform::write_at` (§10a) inside `spawn_blocking`; throttled by the download limiter.
+5. Chunk completion recorded in the journal.
+6. All chunks done → fsync, rename temp → target. If the target exists and the user chose Overwrite, delete then rename.
+7. `412 PreconditionFailed` or a size mismatch on resume → ETag/size changed → discard partial file and chunk rows, restart from zero, log a warning.
+
+### Journal
+
+`transfers.db` in `ProjectDirs::data_dir()`, WAL mode:
+
+```sql
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY, kind TEXT, account_id TEXT, bucket TEXT, key TEXT,
+  local_path TEXT, size INTEGER, etag TEXT, state TEXT, error TEXT, created_at INTEGER
+);
+CREATE TABLE chunks (
+  task_id TEXT, idx INTEGER, done INTEGER,
+  PRIMARY KEY (task_id, idx)
+);
+```
+
+Chunk rows are updated in batched transactions every 1 s or on pause. At startup, Running/Queued tasks load as Paused; Completed tasks from earlier sessions are not shown.
+
+### Retry & progress (TRF-7, TRF-8)
+
+- Own retry loop around each request: up to `network.max_retries`, delay = min(`retry_base_ms` × 2^n, `retry_max_ms`) with jitter, on network errors / 5xx / throttling. SDK retry disabled with `RetryConfig::standard().with_max_attempts(1)` to avoid double retries.
+- Per-task `AtomicU64` bytes counter; a 100 ms ticker aggregates and emits `TaskProgress` (≤ 10 Hz); speed = 5 s sliding window; ETA = remaining / speed.
+
+## 10. GUI layout
+
+- `egui::TopBottomPanel::top` — menu bar (Accounts, Buckets, Files, Tools, Help).
+- `egui::SidePanel::left` — bucket tree (resizable).
+- `egui::TopBottomPanel::bottom` — dock (resizable): Tasks, Properties, Headers, Event log as selectable-label tabs.
+- `egui::CentralPanel` — path bar, search box, file table, pager bar (FIL-7), toolbar, status line.
+- Keyboard: F5 refresh, Ctrl+U web URLs, Ctrl+P properties, Enter open, Backspace parent, Ctrl+A select all, Ctrl+F focus search. Shortcuts use `egui::Modifiers::command`, so Ctrl maps to Cmd on macOS (NFR-7).
+- Fonts (NFR-6): at startup probe these paths in order and add the first existing file as a fallback family; none found → default fonts + warning in Event log.
+
+  | OS | Candidates |
+  |---|---|
+  | Windows | `C:\Windows\Fonts\msyh.ttc`, `C:\Windows\Fonts\simsun.ttc` |
+  | macOS | `/System/Library/Fonts/PingFang.ttc`, `/System/Library/Fonts/STHeiti Light.ttc` |
+  | Linux | `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc` |
+
+## 10a. Platform abstraction (NFR-4, NFR-7)
+
+Module `s3ops-core::platform`, `#[cfg]`-gated:
+
+| fn | Windows | Linux / macOS |
+|---|---|---|
+| `write_at(file, buf, offset)` | `std::os::windows::fs::FileExt::seek_write`, looped until the buffer is fully written | `std::os::unix::fs::FileExt::write_all_at` |
+| `cjk_font_candidates() -> &'static [&'static str]` | §10 table | §10 table |
+| `secret_backend_available() -> bool` | always true | macOS true; Linux probes Secret Service over D-Bus |
+
+Paths via `directories::ProjectDirs::from("dev", "s3ops", "s3ops")`:
+
+| OS | Config dir |
+|---|---|
+| Windows | `%APPDATA%\s3ops\s3ops\config` |
+| Linux | `~/.config/s3ops` |
+| macOS | `~/Library/Application Support/dev.s3ops.s3ops` |
+
+Packaging: Windows `s3ops.exe` (+ `winres` icon); Linux plain binary (+ `.desktop` file); macOS `s3ops.app` via `cargo-bundle`.
+
+CI: GitHub Actions matrix `windows-latest`, `ubuntu-latest`, `macos-latest` running `cargo build --locked` and `cargo test --locked`; the job installs rclone for the integration tests. Only Windows is available locally, so Linux/macOS correctness is established by this matrix.
+
+## 10b. Development environment & disk hygiene
+
+Rust builds of this dependency set (aws-sdk-s3, egui) consume many GiB under `target/`. Space is reclaimed after every build/debug session.
+
+Workspace `Cargo.toml` profiles:
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+# split-debuginfo = "unpacked" on non-Windows targets (set via .cargo/config.toml per target)
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1        # deps compiled once, small, fast enough to drive aws-sdk
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+```
+
+Workflow:
+
+- Day-to-day loop: `cargo check` / `cargo clippy` (no codegen). `cargo build` only when running the app. `cargo test -p <crate>` scoped to the crate being changed. `--release` only at milestone end.
+- `scripts/reclaim.ps1` (Windows) and `scripts/reclaim.sh` (Linux/macOS) run after every build/debug session and are mandatory at the end of each milestone:
+  1. Print `target/` size before.
+  2. `cargo clean --release`.
+  3. Delete `target/debug/incremental` and `target/debug/deps/*.pdb` older than the newest build.
+  4. If `cargo sweep` is installed: `cargo sweep --time 3`.
+  5. If `target/` is still > 5 GiB → `cargo clean`.
+  6. Delete integration-test temp dirs under the OS temp dir matching `s3ops-test-*`.
+  7. Print size after and the freed amount.
+- Optional once: `cargo install cargo-sweep`.
+- Toolchain note: on the development machine cargo lives at `%USERPROFILE%\.cargo\bin` (rustc 1.100.1, `stable-x86_64-pc-windows-msvc`); ensure it is on PATH (in Git Bash: `export PATH="$USERPROFILE/.cargo/bin:$PATH"`).
+
+## 11. Error handling & logging (LOG-1, NFR-5)
+
+- Core errors: `thiserror` enum `CoreError { Auth, NotFound, Denied, Network, Conflict, Io, Other }`, mapped from SDK errors. User-facing text = short message + S3 error code.
+- Event log tab receives `Event::Log` for every failed S3 call and every task state change.
+- `tracing` file log, daily rolling, in `data_dir/logs`. A redaction helper renders access keys as first 4 chars + `****`; secret keys and master passwords are never formatted (wrapped in types without `Debug`/`Display`).
+
+## 12. Testing strategy
+
+- **Unit**: URL builder/encoding; part-size calculation (incl. 5 TiB object → ≤ 10000 parts); chunk planning; glob matcher; journal resume logic; config round-trip; master-password encrypt/decrypt + wrong password.
+- **Settings**: validation rejects out-of-range values per the SET-1 table; config round-trip keeps every key.
+- **Local integration** (default `cargo test`): spawn `rclone serve s3 --auth-key s3ops,s3opssecret --addr 127.0.0.1:<free port> <tempdir>` with an `S3 Compatible` + path-style account. Cover list, search, upload (small + multipart), download (multi-range), resume after a simulated kill mid-download (cancel token, then resume → identical SHA-256), ETag-change restart. Skip with a message if `rclone` is not on PATH.
+- **Pagination**: seed 2,500 keys under one prefix on the rclone server with `list_page_size = 1000` → pages of 1000 / 1000 / 500; Next/Prev return identical page contents; `has_more = false` on page 3.
+- **Live AWS** (ignored by default; `cargo test -- --ignored live_`): reads `S3OPS_TEST_ACCESS_KEY`, `S3OPS_TEST_SECRET_KEY`, `S3OPS_TEST_BUCKET` (= `acrotech-images`), `S3OPS_TEST_REGION` (= `us-west-1`) from the environment. Covers list buckets, list prefix, bucket props, web-URL public check. Writes only under `s3ops-test/<uuid>/` and deletes it at the end.
+- Credentials never appear in docs, tests or repo files; only the env var names above.
+
+## 13. Milestones
+
+Each milestone ends with running `scripts/reclaim.ps1` / `scripts/reclaim.sh` (§10b).
+
+| Milestone | Scope | Requirement IDs |
+|---|---|---|
+| M0 | Workspace, profiles and reclaim scripts (§10b), config, secrets, platform module | ACC-6, SET-1 (config model), NFR-4, NFR-5, NFR-7 |
+| M1 | Accounts UI, bucket tree, paged listing, fonts | ACC-1, ACC-2, ACC-3, ACC-4, ACC-5, BKT-1, BKT-3, FIL-1, FIL-7, NFR-1, NFR-2, NFR-6, NFR-8 |
+| M2 | Bucket properties, object Properties/Headers, web URLs, search | BKT-2, FIL-4, FIL-5, FIL-6 |
+| M3 | Transfer engine + uploads | FIL-2, TRF-1, TRF-2, TRF-3, TRF-7, TRF-8, TRF-10, NFR-3 |
+| M4 | Downloads + resume | FIL-3, TRF-4, TRF-5, TRF-6 |
+| M5 | Polish: Options dialog, conflicts, Event log, packaging per OS, CI matrix | SET-1, TRF-9, LOG-1, NFR-4, NFR-7 |

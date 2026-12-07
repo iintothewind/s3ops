@@ -1,0 +1,25 @@
+# Normalize all text files to LF in the repo and in the working tree, on every OS.
+* text=auto eol=lf
+
+# Binary files: no EOL conversion, no textual diff.
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.ico    binary
+*.icns   binary
+*.ttf    binary
+*.ttc    binary
+*.otf    binary
+*.woff   binary
+*.woff2  binary
+*.zip    binary
+*.gz     binary
+*.7z     binary
+*.exe    binary
+*.dll    binary
+*.so     binary
+*.dylib  binary
+*.pdb    binary
+*.db     binary
+*.sqlite binary
