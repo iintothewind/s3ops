@@ -10,6 +10,10 @@ repository.workspace = true
 argon2.workspace = true
 aws-sdk-s3.workspace = true
 base64.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+http-body.workspace = true
+mime_guess.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
@@ -30,3 +34,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

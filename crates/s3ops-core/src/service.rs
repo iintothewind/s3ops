@@ -13,6 +13,7 @@ use crate::config::{Account, SecretRef, Settings};
 use crate::events::{Command, Event, ReqId};
 use crate::s3::{Matcher, S3Session};
 use crate::secrets::{Credentials, load_credentials};
+use crate::transfer::{LogLevel, Manager, ManagerHandle, Msg, upload_entries};
 use crate::{CoreError, Result};
 
 /// Wakes the GUI after events were queued (wraps `egui::Context::request_repaint`).
@@ -33,8 +34,15 @@ impl CoreHandle {
             .build()?;
         let (commands, rx) = mpsc::unbounded_channel();
         let (tx, events) = crossbeam_channel::unbounded();
+        let emitter = Emitter { tx, repaint };
+        let transfers = {
+            let _guard = runtime.enter();
+            let sink = emitter.clone();
+            Manager::spawn(Arc::new(move |event| sink.emit(event)))
+        };
         let dispatcher = Dispatcher {
-            emitter: Emitter { tx, repaint },
+            emitter,
+            transfers,
             session: None,
             pending: None,
             unlocked: HashMap::new(),
@@ -74,6 +82,7 @@ impl Emitter {
 
 struct Dispatcher {
     emitter: Emitter,
+    transfers: ManagerHandle,
     session: Option<Arc<S3Session>>,
     /// Master-password account waiting for `Unlock`.
     pending: Option<(Account, Settings)>,
@@ -212,6 +221,40 @@ impl Dispatcher {
                     emitter.emit(Event::Presigned { req_id, result });
                 },
             ),
+            Command::EnqueueUploads { bucket, prefix, paths } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Error,
+                        message: "Cannot upload: no active account".into(),
+                    });
+                    return;
+                };
+                let (transfers, emitter) = (self.transfers.clone(), self.emitter.clone());
+                tokio::spawn(async move {
+                    let walked = tokio::task::spawn_blocking(move || upload_entries(&prefix, &paths)).await;
+                    match walked {
+                        Ok(Ok(entries)) if entries.is_empty() => emitter.emit(Event::Log {
+                            level: LogLevel::Warn,
+                            message: "Nothing to upload: the selection contains no files".into(),
+                        }),
+                        Ok(Ok(entries)) => transfers.send(Msg::Enqueue {
+                            session,
+                            bucket,
+                            entries,
+                        }),
+                        Ok(Err(e)) => emitter.emit(Event::Log {
+                            level: LogLevel::Error,
+                            message: format!("Cannot read the selected files: {e}"),
+                        }),
+                        Err(e) => emitter.emit(Event::Log {
+                            level: LogLevel::Error,
+                            message: e.to_string(),
+                        }),
+                    }
+                });
+            }
+            Command::TaskCtl { id, action } => self.transfers.send(Msg::Ctl(id, action)),
+            Command::TaskCtlAll(action) => self.transfers.send(Msg::CtlAll(action)),
             Command::CancelRequest { req_id } => {
                 if let Some(token) = self.cancels.lock().expect("cancel registry poisoned").remove(&req_id) {
                     token.cancel();

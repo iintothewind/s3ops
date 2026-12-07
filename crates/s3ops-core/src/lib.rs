@@ -9,5 +9,6 @@ pub mod redact;
 pub mod s3;
 pub mod secrets;
 pub mod service;
+pub mod transfer;
 
 pub use error::{CoreError, Result};

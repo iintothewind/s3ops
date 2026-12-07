@@ -13,6 +13,11 @@ s3ops-core = { path = "crates/s3ops-core" }
 argon2 = "0.6"
 aws-sdk-s3 = { version = "1.163", features = ["behavior-version-latest"] }
 base64 = "0.23"
+bytes = "1"
+crc32fast = "1"
+http-body = "1"
+mime_guess = "2"
+rfd = "0.18"
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossbeam-channel = "0.5"

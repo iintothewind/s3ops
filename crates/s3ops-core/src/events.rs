@@ -1,12 +1,15 @@
 //! Messages between the GUI thread and core (docs/design.md §3). Variants are added with the
 //! milestone that first uses them.
 
+use std::path::PathBuf;
+
 use uuid::Uuid;
 
 use crate::config::{Account, Settings};
 use crate::redact::SecretString;
 use crate::s3::{BucketInfo, ObjectHead, Page, PropValue, SearchChunk, UrlInfo};
 use crate::secrets::Credentials;
+use crate::transfer::{LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskState};
 
 /// Correlates a request with its response; the GUI drops responses whose id is stale.
 pub type ReqId = u64;
@@ -64,6 +67,17 @@ pub enum Command {
     CancelRequest {
         req_id: ReqId,
     },
+    /// Queue uploads of local files/folders into `bucket`/`prefix` (FIL-2).
+    EnqueueUploads {
+        bucket: String,
+        prefix: String,
+        paths: Vec<PathBuf>,
+    },
+    TaskCtl {
+        id: TaskId,
+        action: TaskAction,
+    },
+    TaskCtlAll(TaskAllAction),
     /// ListBuckets with unsaved dialog values (ACC-5). `credentials: None` uses the stored keys
     /// of an already unlocked or keyring-backed account.
     TestConnection {
@@ -119,5 +133,22 @@ pub enum Event {
     ConnectionTested {
         req_id: ReqId,
         result: Result<usize, String>,
+    },
+    TaskAdded(TaskInfo),
+    /// `speed` in bytes/s over the last 5 s.
+    TaskProgress {
+        id: TaskId,
+        bytes_done: u64,
+        speed: f64,
+    },
+    TaskState {
+        id: TaskId,
+        state: TaskState,
+        error: Option<String>,
+    },
+    TasksRemoved(Vec<TaskId>),
+    Log {
+        level: LogLevel,
+        message: String,
     },
 }

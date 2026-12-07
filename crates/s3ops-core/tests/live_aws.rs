@@ -85,3 +85,199 @@ fn live_list_buckets_and_pages_across_regions() {
         assert!(sub.objects.iter().all(|o| o.key.starts_with(folder.as_str())));
     }
 }
+
+/// Uploads (incl. a multipart upload and a cancelled one) under `s3ops-test/<uuid>/` and deletes
+/// everything below that prefix afterwards.
+#[test]
+#[ignore = "needs AWS credentials in S3OPS_TEST_*; writes and deletes under s3ops-test/"]
+fn live_upload_multipart_cancel_and_cleanup() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region};
+    use s3ops_core::config::SecretRef;
+    use s3ops_core::events::{Command, Event};
+    use s3ops_core::secrets::seal;
+    use s3ops_core::service::CoreHandle;
+    use s3ops_core::transfer::{TaskAction, TaskState};
+
+    let bucket = env("S3OPS_TEST_BUCKET");
+    let prefix = format!("s3ops-test/{}/", uuid::Uuid::new_v4());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sdk = aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(env("S3OPS_TEST_REGION")))
+            .credentials_provider(SdkCredentials::new(
+                env("S3OPS_TEST_ACCESS_KEY"),
+                env("S3OPS_TEST_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .build(),
+    );
+
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let mut data = vec![0u8; 12 * 1024 * 1024 + 7];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i * 31 % 251) as u8;
+    }
+    std::fs::write(local.path().join("multi part.bin"), &data).unwrap();
+    std::fs::write(local.path().join("cancel.bin"), vec![1u8; 20 * 1024 * 1024]).unwrap();
+
+    let mut settings = Settings::default();
+    settings.upload.multipart_threshold_mib = 5;
+    settings.upload.part_size_mib = 5;
+    settings.upload.parts_per_file = 3;
+    // Slow enough that the cancel arrives while parts are still in flight.
+    settings.network.upload_limit_kibps = 4096;
+    let mut account = Account::new("live", AccountKind::AmazonS3);
+    let creds = Credentials::new(env("S3OPS_TEST_ACCESS_KEY"), env("S3OPS_TEST_SECRET_KEY"));
+    account.secret = SecretRef::Master(seal("pw", &creds).unwrap());
+    let account_id = account.id;
+    let core = CoreHandle::start(Arc::new(|| {})).unwrap();
+    core.send(Command::SetAccount { account, settings });
+    core.send(Command::Unlock {
+        account_id,
+        password: "pw".into(),
+    });
+
+    #[derive(Default)]
+    struct Seen {
+        ids: HashMap<String, u64>,
+        states: HashMap<u64, TaskState>,
+        progress: HashMap<u64, u64>,
+    }
+    impl Seen {
+        fn state(&self, name: &str) -> Option<TaskState> {
+            self.ids.get(name).and_then(|id| self.states.get(id)).copied()
+        }
+        fn pump(&mut self, core: &CoreHandle, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while !done(self) {
+                assert!(Instant::now() < deadline, "timed out: {:?}", self.states);
+                match core.try_recv() {
+                    Some(Event::TaskAdded(info)) => {
+                        self.ids
+                            .insert(info.key.rsplit('/').next().unwrap().to_owned(), info.id);
+                    }
+                    Some(Event::TaskState { id, state, error }) => {
+                        assert!(state != TaskState::Failed, "task {id} failed: {error:?}");
+                        self.states.insert(id, state);
+                    }
+                    Some(Event::TaskProgress { id, bytes_done, .. }) => {
+                        self.progress.insert(id, bytes_done);
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+    }
+    let mut seen = Seen::default();
+
+    let enqueue = |name: &str| Command::EnqueueUploads {
+        bucket: bucket.clone(),
+        prefix: prefix.clone(),
+        paths: vec![local.path().join(name)],
+    };
+
+    // Multipart upload (3 parts of 5 MiB) arrives intact.
+    core.send(enqueue("multi part.bin"));
+    seen.pump(&core, |s| s.state("multi part.bin") == Some(TaskState::Completed));
+
+    // Cancel a multipart upload mid-way: no object and no unfinished upload remains.
+    core.send(enqueue("cancel.bin"));
+    seen.pump(&core, |s| {
+        s.ids
+            .get("cancel.bin")
+            .and_then(|id| s.progress.get(id))
+            .is_some_and(|b| *b > 0)
+    });
+    let cancel_id = seen.ids["cancel.bin"];
+    core.send(Command::TaskCtl {
+        id: cancel_id,
+        action: TaskAction::Cancel,
+    });
+    seen.pump(&core, |s| s.states.get(&cancel_id) == Some(&TaskState::Cancelled));
+    std::thread::sleep(Duration::from_secs(3));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let key = format!("{prefix}multi part.bin");
+            let got = sdk.get_object().bucket(&bucket).key(&key).send().await.unwrap();
+            let body = got.body.collect().await.unwrap().into_bytes();
+            assert!(body[..] == data[..], "multipart object differs");
+
+            let cancelled = sdk
+                .head_object()
+                .bucket(&bucket)
+                .key(format!("{prefix}cancel.bin"))
+                .send()
+                .await;
+            assert!(cancelled.is_err(), "cancelled upload left an object");
+            let pending = sdk
+                .list_multipart_uploads()
+                .bucket(&bucket)
+                .prefix(&prefix)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                pending.uploads().is_empty(),
+                "cancelled multipart upload was not aborted"
+            );
+        })
+    }));
+
+    // Cleanup regardless of the outcome above.
+    rt.block_on(async {
+        let pending = sdk
+            .list_multipart_uploads()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .send()
+            .await
+            .unwrap();
+        for u in pending.uploads() {
+            let _ = sdk
+                .abort_multipart_upload()
+                .bucket(&bucket)
+                .key(u.key().unwrap_or_default())
+                .upload_id(u.upload_id().unwrap_or_default())
+                .send()
+                .await;
+        }
+        let listed = sdk
+            .list_objects_v2()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .send()
+            .await
+            .unwrap();
+        for o in listed.contents() {
+            sdk.delete_object()
+                .bucket(&bucket)
+                .key(o.key().unwrap())
+                .send()
+                .await
+                .unwrap();
+        }
+        let left = sdk
+            .list_objects_v2()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(left.key_count(), Some(0), "cleanup left objects under {prefix}");
+    });
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

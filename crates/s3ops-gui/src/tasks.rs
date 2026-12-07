@@ -1,0 +1,287 @@
+//! Tasks tab (TRF-1, TRF-8): one row per transfer with progress, speed, ETA and controls.
+
+use std::collections::BTreeMap;
+
+use eframe::egui::{self, Align, Color32, Layout, ProgressBar, RichText};
+use egui_extras::{Column, TableBuilder};
+use s3ops_core::events::Command;
+use s3ops_core::format::human_size;
+use s3ops_core::transfer::{TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
+
+const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
+
+pub struct TaskRow {
+    pub info: TaskInfo,
+    pub state: TaskState,
+    pub error: Option<String>,
+    pub done: u64,
+    pub speed: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Running,
+    Queued,
+    Stopped,
+    Failed,
+    Completed,
+    All,
+}
+
+impl Filter {
+    const ALL: [Filter; 6] = [
+        Filter::Running,
+        Filter::Queued,
+        Filter::Stopped,
+        Filter::Failed,
+        Filter::Completed,
+        Filter::All,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::Running => "Running",
+            Filter::Queued => "Queued",
+            Filter::Stopped => "Stopped",
+            Filter::Failed => "Failed",
+            Filter::Completed => "Completed",
+            Filter::All => "All",
+        }
+    }
+
+    fn accepts(self, state: TaskState) -> bool {
+        match self {
+            Filter::Running => state == TaskState::Running,
+            Filter::Queued => state == TaskState::Queued,
+            Filter::Stopped => matches!(state, TaskState::Paused | TaskState::Cancelled),
+            Filter::Failed => state == TaskState::Failed,
+            Filter::Completed => state == TaskState::Completed,
+            Filter::All => true,
+        }
+    }
+}
+
+fn state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Queued => "Queued",
+        TaskState::Running => "Running",
+        TaskState::Paused => "Stopped",
+        TaskState::Completed => "Completed",
+        TaskState::Failed => "Failed",
+        TaskState::Cancelled => "Cancelled",
+    }
+}
+
+/// `h:mm:ss` or `m:ss`.
+pub fn format_eta(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+pub struct Tasks {
+    rows: BTreeMap<TaskId, TaskRow>,
+    filter: Filter,
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            filter: Filter::All,
+        }
+    }
+}
+
+impl Tasks {
+    pub fn added(&mut self, info: TaskInfo) {
+        self.rows.insert(
+            info.id,
+            TaskRow {
+                info,
+                state: TaskState::Queued,
+                error: None,
+                done: 0,
+                speed: 0.0,
+            },
+        );
+    }
+
+    pub fn progress(&mut self, id: TaskId, done: u64, speed: f64) {
+        if let Some(row) = self.rows.get_mut(&id) {
+            row.done = done;
+            row.speed = speed;
+        }
+    }
+
+    /// Returns the task when it exists.
+    pub fn state(&mut self, id: TaskId, state: TaskState, error: Option<String>) -> Option<&TaskRow> {
+        let row = self.rows.get_mut(&id)?;
+        row.state = state;
+        row.error = error;
+        if state != TaskState::Running {
+            row.speed = 0.0;
+        }
+        Some(row)
+    }
+
+    pub fn removed(&mut self, ids: &[TaskId]) {
+        for id in ids {
+            self.rows.remove(id);
+        }
+    }
+
+    /// True while any upload is queued or running.
+    pub fn uploads_pending(&self) -> bool {
+        self.rows
+            .values()
+            .any(|r| r.info.kind == TaskKind::Upload && matches!(r.state, TaskState::Queued | TaskState::Running))
+    }
+
+    /// Draws the tab; returns the commands for the clicked controls.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<Command> {
+        let mut commands = Vec::new();
+        ui.horizontal(|ui| {
+            for filter in Filter::ALL {
+                let count = self.rows.values().filter(|r| filter.accepts(r.state)).count();
+                ui.selectable_value(&mut self.filter, filter, format!("{} ({count})", filter.label()));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, action) in [
+                    ("Clear completed", TaskAllAction::ClearCompleted),
+                    ("Cancel All", TaskAllAction::CancelAll),
+                    ("Stop All", TaskAllAction::StopAll),
+                    ("Start All", TaskAllAction::StartAll),
+                ] {
+                    if ui.button(label).clicked() {
+                        commands.push(Command::TaskCtlAll(action));
+                    }
+                }
+            });
+        });
+        ui.separator();
+
+        let rows: Vec<&TaskRow> = self.rows.values().filter(|r| self.filter.accepts(r.state)).collect();
+        if rows.is_empty() {
+            ui.weak("No tasks.");
+            return commands;
+        }
+        ui.style_mut().interaction.selectable_labels = false;
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        TableBuilder::new(ui)
+            .id_salt("tasks_table")
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(Column::initial(90.0))
+            .column(Column::initial(50.0))
+            .column(Column::initial(150.0))
+            .column(Column::initial(90.0).clip(true))
+            .column(Column::initial(90.0))
+            .column(Column::initial(70.0))
+            .column(Column::initial(70.0))
+            .header(row_height, |mut header| {
+                for title in ["Task", "Size", "%", "Progress", "Status", "Speed", "ETA", ""] {
+                    header.col(|ui| {
+                        ui.strong(title);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_height, rows.len(), |mut row| {
+                    let r = rows[row.index()];
+                    let fraction = if r.info.size == 0 {
+                        f32::from(u8::from(r.state == TaskState::Completed))
+                    } else {
+                        (r.done as f64 / r.info.size as f64).min(1.0) as f32
+                    };
+                    let arrow = match r.info.kind {
+                        TaskKind::Upload => "⬆",
+                        TaskKind::Download => "⬇",
+                    };
+                    row.col(|ui| {
+                        ui.label(format!("{arrow} {}/{}", r.info.bucket, r.info.key))
+                            .on_hover_text(r.info.local_path.display().to_string());
+                    });
+                    row.col(|ui| {
+                        ui.label(human_size(r.info.size));
+                    });
+                    row.col(|ui| {
+                        ui.label(format!("{:.0}%", fraction * 100.0));
+                    });
+                    row.col(|ui| {
+                        ui.add(ProgressBar::new(fraction).desired_height(row_height - 8.0));
+                    });
+                    row.col(|ui| match &r.error {
+                        Some(e) => {
+                            ui.label(RichText::new(state_label(r.state)).color(ERROR))
+                                .on_hover_text(e);
+                        }
+                        None => {
+                            ui.label(state_label(r.state));
+                        }
+                    });
+                    let running = r.state == TaskState::Running;
+                    row.col(|ui| {
+                        if running {
+                            ui.label(format!("{}/s", human_size(r.speed as u64)));
+                        }
+                    });
+                    row.col(|ui| {
+                        if running && r.speed > 0.0 {
+                            let remaining = r.info.size.saturating_sub(r.done) as f64;
+                            ui.label(format_eta((remaining / r.speed) as u64));
+                        }
+                    });
+                    row.col(|ui| {
+                        let id = r.info.id;
+                        let mut act = |ui: &mut egui::Ui, icon: &str, tip: &str, action: TaskAction| {
+                            if ui.small_button(icon).on_hover_text(tip).clicked() {
+                                commands.push(Command::TaskCtl { id, action });
+                            }
+                        };
+                        match r.state {
+                            TaskState::Queued | TaskState::Running => {
+                                act(ui, "⏸", "Pause", TaskAction::Pause);
+                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                            }
+                            TaskState::Paused => {
+                                act(ui, "▶", "Resume", TaskAction::Resume);
+                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                            }
+                            TaskState::Failed => {
+                                act(ui, "↻", "Retry", TaskAction::Retry);
+                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                            }
+                            TaskState::Cancelled => act(ui, "↻", "Retry", TaskAction::Retry),
+                            TaskState::Completed => {}
+                        }
+                    });
+                });
+            });
+        commands
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eta_format() {
+        assert_eq!(format_eta(5), "0:05");
+        assert_eq!(format_eta(65), "1:05");
+        assert_eq!(format_eta(3_725), "1:02:05");
+    }
+
+    #[test]
+    fn stopped_filter_covers_paused_and_cancelled() {
+        assert!(Filter::Stopped.accepts(TaskState::Paused));
+        assert!(Filter::Stopped.accepts(TaskState::Cancelled));
+        assert!(!Filter::Stopped.accepts(TaskState::Failed));
+    }
+}

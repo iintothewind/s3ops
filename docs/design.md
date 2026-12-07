@@ -14,7 +14,8 @@ Crate versions are pinned to the latest stable at implementation time and record
 | S3 | `aws-sdk-s3` (`behavior-version-latest`; config built directly, no `aws-config` credential chain) | SigV4, presigning, `accelerate(true)`, `force_path_style`, `endpoint_url` |
 | Anonymous HTTP | `reqwest` | Public-URL HEAD check (FIL-5) |
 | Secrets | `keyring`, `argon2`, `chacha20poly1305`, `zeroize` | Native backends: Windows Credential Manager, macOS Keychain, Linux Secret Service (D-Bus) |
-| Bandwidth limiting | `governor` | Token bucket; one limiter per direction shared by all transfers |
+| Bandwidth limiting | own `RateLimiter` (no crate) | Token bucket; one limiter per direction shared by all transfers |
+| Upload bodies | `bytes`, `http-body`, `crc32fast`, `mime_guess` | Progress-reporting body, per-request CRC32, Content-Type |
 | Journal | `rusqlite` (`bundled`) | Transfer journal (TRF-6) |
 | Config | `serde`, `toml`, `directories` | |
 | Logging | `tracing`, `tracing-appender` | LOG-1 |
@@ -204,7 +205,7 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 - A `TransferManager` tokio task owns all task state. Two FIFO queues (upload, download), each gated by a `Semaphore` sized `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4).
 - Per-file inner `Semaphore` sized `upload.parts_per_file` / `download.ranges_per_file`.
 - Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1).
-- Bandwidth: one `governor` limiter per direction when `network.*_limit_kibps > 0`, shared by all transfers.
+- Bandwidth: one token-bucket limiter per direction (`transfer::RateLimiter`, no burst) when `network.*_limit_kibps > 0`, shared by all transfers; request bodies wait on it per 64 KiB frame.
 
 ```mermaid
 stateDiagram-v2
@@ -225,12 +226,15 @@ stateDiagram-v2
 
 ### Upload (FIL-2, TRF-2, TRF-3, TRF-10)
 
-- size < `upload.multipart_threshold_mib` → `PutObject` with `ByteStream::from_path`.
-- Otherwise `CreateMultipartUpload`; part size = max(`upload.part_size_mib`, ceil(size / 10000) rounded up to MiB); each part read via `ByteStream::read_from().path(p).offset(o).length(Length::Exact(n))`; `UploadPart` concurrently; `CompleteMultipartUpload` with parts sorted by number.
+- size < `upload.multipart_threshold_mib` → `PutObject`.
+- Otherwise `CreateMultipartUpload` (checksum algorithm CRC32); part size = max(`upload.part_size_mib`, ceil(size / 10000) rounded up to MiB); `UploadPart` concurrently; `CompleteMultipartUpload` with parts sorted by number and their CRC32s.
+- Bodies: the file (or part) is read into memory and sent through `ProgressBody`, an `http_body::Body` that yields 64 KiB frames, adds each frame to the task's progress counter and waits on the upload limiter. Buffered data is bounded by concurrent files × parts per file × part size (NFR-3). A failed attempt's bytes are subtracted before the retry.
+- Integrity: payload signing is disabled (`UNSIGNED-PAYLOAD`) and the SDK's automatic checksums are off (`RequestChecksumCalculation::WhenRequired`); s3ops sends its own `x-amz-checksum-crc32` per request, which the server verifies. This avoids the SDK's aws-chunked streaming encoding, which some S3-compatible servers (e.g. `rclone serve s3`) store verbatim.
 - Content-Type from `mime_guess`.
 - Acceleration: effective flag = account `accelerate` if set, else `upload.use_acceleration`. When on, the bucket's `GetBucketAccelerateConfiguration` status (cached) must be `Enabled` to use an `accelerate(true)` client; otherwise warn in Event log and use the normal client.
 - Pause / Cancel → cancel in-flight parts and `AbortMultipartUpload`; Resume restarts from zero.
-- Existing key detected with `HeadObject` before start → TRF-9 conflict prompt.
+- Existing key detected with `HeadObject` before start → TRF-9 conflict prompt (M5; until then an existing key is overwritten, as S3 does).
+- Known server bug: `rclone serve s3` answers CreateMultipartUpload with the root element `InitiateMultipartUpload` instead of `InitiateMultipartUploadResult` (rclone/rclone#10474), which aws-sdk-rust rejects; multipart uploads to such servers fail until rclone is fixed.
 
 ### Download (FIL-3, TRF-4, TRF-5, TRF-6, TRF-9)
 

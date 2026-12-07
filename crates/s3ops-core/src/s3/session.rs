@@ -8,7 +8,7 @@ use std::time::Duration;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region};
+use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region, RequestChecksumCalculation};
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 
 use super::{BucketInfo, ObjectInfo, Page};
@@ -26,6 +26,8 @@ pub struct S3Session {
     creds: Credentials,
     clients: Mutex<HashMap<(String, bool), Client>>,
     regions: Mutex<HashMap<String, String>>,
+    /// Bucket → Transfer Acceleration status is `Enabled`.
+    accelerated: Mutex<HashMap<String, bool>>,
     /// Plain HTTP for presigned and anonymous requests (FIL-5, FIL-6).
     pub(super) http: reqwest::Client,
 }
@@ -43,6 +45,7 @@ impl S3Session {
             creds,
             clients: Mutex::default(),
             regions: Mutex::default(),
+            accelerated: Mutex::default(),
             http,
         }
     }
@@ -55,7 +58,7 @@ impl S3Session {
         &self.settings
     }
 
-    pub(super) fn client(&self, region: &str, accelerate: bool) -> Client {
+    pub(crate) fn client(&self, region: &str, accelerate: bool) -> Client {
         let mut clients = self.clients.lock().expect("client cache poisoned");
         clients
             .entry((region.to_owned(), accelerate))
@@ -83,6 +86,9 @@ impl S3Session {
             .accelerate(accelerate)
             // Retries are owned by s3ops (TRF-7), not the SDK.
             .retry_config(RetryConfig::standard().with_max_attempts(1))
+            // Upload bodies are streamed; s3ops sends its own CRC32 per request instead of the
+            // SDK's aws-chunked trailers, which some S3-compatible servers store verbatim.
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .timeout_config(timeouts);
         if let Some(url) = endpoint_url(&self.account, region) {
             builder = builder.endpoint_url(url);
@@ -143,6 +149,50 @@ impl S3Session {
         };
         self.remember_region(bucket, &region);
         Ok(region)
+    }
+
+    /// Client for uploads into `bucket` (TRF-3): the Transfer Acceleration endpoint when the
+    /// account asks for it and the bucket has it `Enabled`; otherwise the regular endpoint plus
+    /// a warning explaining why acceleration is not used.
+    pub(crate) async fn upload_client(&self, bucket: &str) -> Result<(Client, Option<String>)> {
+        let region = self.bucket_region(bucket).await?;
+        if !self.account.uses_acceleration(&self.settings) {
+            return Ok((self.client(&region, false), None));
+        }
+        if self.account.kind == AccountKind::S3Compatible {
+            let warning = "Transfer Acceleration is only available on Amazon S3; using the configured endpoint";
+            return Ok((self.client(&region, false), Some(warning.to_owned())));
+        }
+        let cached = self
+            .accelerated
+            .lock()
+            .expect("accelerate cache poisoned")
+            .get(bucket)
+            .copied();
+        let enabled = match cached {
+            Some(enabled) => enabled,
+            None => {
+                let out = self
+                    .client(&region, false)
+                    .get_bucket_accelerate_configuration()
+                    .bucket(bucket)
+                    .send()
+                    .await;
+                let enabled = out.is_ok_and(|o| o.status().is_some_and(|s| s.as_str() == "Enabled"));
+                self.accelerated
+                    .lock()
+                    .expect("accelerate cache poisoned")
+                    .insert(bucket.to_owned(), enabled);
+                enabled
+            }
+        };
+        if enabled {
+            Ok((self.client(&region, true), None))
+        } else {
+            let warning =
+                format!("Transfer Acceleration is not enabled on bucket {bucket}; using the regular endpoint");
+            Ok((self.client(&region, false), Some(warning)))
+        }
     }
 
     fn remember_region(&self, bucket: &str, region: &str) {
@@ -281,7 +331,7 @@ fn shorten(text: String) -> String {
     }
 }
 
-pub(super) fn s3_error<E>(err: SdkError<E>) -> CoreError
+pub(crate) fn s3_error<E>(err: SdkError<E>) -> CoreError
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {

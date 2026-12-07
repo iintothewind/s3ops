@@ -4,6 +4,7 @@ mod app;
 mod dialogs;
 mod file_table;
 mod listing;
+mod tasks;
 
 use std::sync::Arc;
 

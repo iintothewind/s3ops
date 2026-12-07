@@ -3,12 +3,15 @@
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
 use s3ops_core::config::{Account, Config, ConfigStore};
 use s3ops_core::events::{Command, Event, ReqId};
-use s3ops_core::format::human_size;
+use s3ops_core::format::{human_size, local_time};
 use s3ops_core::platform::secret_backend_available;
 use s3ops_core::redact::SecretString;
 use s3ops_core::s3::{BucketInfo, ObjectHead, parent_prefix, parse_location};
 use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
 use s3ops_core::service::CoreHandle;
+use s3ops_core::transfer::{LogLevel, TaskKind, TaskState};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::dialogs::{
@@ -17,6 +20,7 @@ use crate::dialogs::{
 };
 use crate::file_table::{FileTable, RowKind};
 use crate::listing::PagedListing;
+use crate::tasks::Tasks;
 
 const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
 const ACCOUNT_KEYS: [Key; 9] = [
@@ -88,8 +92,19 @@ struct SearchResults {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DockTab {
+    Tasks,
     Properties,
     Headers,
+    EventLog,
+}
+
+/// Event log entries kept in memory (LOG-1); older ones are dropped.
+const MAX_LOG_LINES: usize = 1000;
+
+struct LogLine {
+    time: String,
+    level: LogLevel,
+    message: String,
 }
 
 /// Bottom dock with object details of the single selected file (FIL-6).
@@ -118,6 +133,10 @@ pub struct App {
     dialogs: Dialogs,
     search: Search,
     dock: Dock,
+    tasks: Tasks,
+    log: VecDeque<LogLine>,
+    /// An upload into the listed folder finished; refresh once the upload queue drains.
+    refresh_after_uploads: bool,
     message: Option<String>,
 }
 
@@ -148,11 +167,14 @@ impl App {
             dialogs: Dialogs::default(),
             search: Search::default(),
             dock: Dock {
-                tab: DockTab::Properties,
+                tab: DockTab::Tasks,
                 key: None,
                 req_id: None,
                 result: None,
             },
+            tasks: Tasks::default(),
+            log: VecDeque::new(),
+            refresh_after_uploads: false,
             message,
         };
         if let Some(id) = app.config.last_account().map(|a| a.id) {
@@ -512,6 +534,23 @@ impl App {
         });
     }
 
+    /// Queues `paths` (files or folders) for upload into the listed folder (FIL-2).
+    fn enqueue_uploads(&mut self, paths: Vec<PathBuf>) {
+        let Some(l) = &self.listing else {
+            self.message = Some("Open a bucket folder to upload into.".into());
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        self.core.send(Command::EnqueueUploads {
+            bucket: l.bucket.clone(),
+            prefix: l.prefix.clone(),
+            paths,
+        });
+        self.dock.tab = DockTab::Tasks;
+    }
+
     fn open(&mut self, row: RowKind) {
         let Some(bucket) = self.listing.as_ref().map(|l| l.bucket.clone()) else {
             return;
@@ -614,6 +653,32 @@ impl App {
                         row.presign_req = None;
                         row.presigned = Some(result);
                     }
+                }
+                Event::TaskAdded(info) => self.tasks.added(info),
+                Event::TaskProgress { id, bytes_done, speed } => self.tasks.progress(id, bytes_done, speed),
+                Event::TaskState { id, state, error } => {
+                    let listed = self.listing.as_ref().map(|l| (l.bucket.clone(), l.prefix.clone()));
+                    if let Some(row) = self.tasks.state(id, state, error)
+                        && state == TaskState::Completed
+                        && row.info.kind == TaskKind::Upload
+                        && listed.is_some_and(|(b, p)| row.info.bucket == b && row.info.key.starts_with(&p))
+                    {
+                        self.refresh_after_uploads = true;
+                    }
+                }
+                Event::TasksRemoved(ids) => self.tasks.removed(&ids),
+                Event::Log { level, message } => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    if self.log.len() == MAX_LOG_LINES {
+                        self.log.pop_front();
+                    }
+                    self.log.push_back(LogLine {
+                        time: local_time(secs),
+                        level,
+                        message,
+                    });
                 }
                 Event::ConnectionTested { req_id, result } => {
                     if let Some(edit) = self.dialogs.edit.as_mut().filter(|e| e.test_req == Some(req_id)) {
@@ -894,7 +959,18 @@ impl App {
                     }
                 });
             }
+            let mut picked = None;
             ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.listing.is_some(), |ui| {
+                    ui.menu_button("⬆ Upload ▾", |ui| {
+                        if ui.button("Files…").clicked() {
+                            picked = rfd::FileDialog::new().set_title("Upload files").pick_files();
+                        }
+                        if ui.button("Folder…").clicked() {
+                            picked = rfd::FileDialog::new().set_title("Upload folder").pick_folders();
+                        }
+                    });
+                });
                 if ui
                     .add_enabled(self.listing.is_some(), egui::Button::new("⟳ Refresh"))
                     .clicked()
@@ -914,6 +990,9 @@ impl App {
             }
             if refresh {
                 self.refresh_listing();
+            }
+            if let Some(paths) = picked {
+                self.enqueue_uploads(paths);
             }
         });
 
@@ -974,12 +1053,79 @@ impl App {
         });
     }
 
+    /// Drag-and-drop from the OS file manager uploads into the listed folder (FIL-2).
+    fn file_drops(&mut self, ctx: &egui::Context) {
+        if self.dialogs.any_open() {
+            return;
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering && let Some(l) = &self.listing {
+            let text = format!("Drop to upload into {}/{}", l.bucket, l.prefix);
+            egui::Area::new(egui::Id::unique("drop_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.heading(text));
+                });
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.enqueue_uploads(dropped);
+        }
+    }
+
+    fn event_log(&mut self, ui: &mut egui::Ui) {
+        if self.log.is_empty() {
+            ui.weak("No events yet.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &self.log {
+                    ui.horizontal(|ui| {
+                        ui.monospace(&line.time);
+                        let (text, color) = match line.level {
+                            LogLevel::Info => ("INFO ", ui.visuals().text_color()),
+                            LogLevel::Warn => ("WARN ", Color32::from_rgb(200, 140, 20)),
+                            LogLevel::Error => ("ERROR", ERROR),
+                        };
+                        ui.label(RichText::new(text).monospace().color(color));
+                        ui.label(&line.message);
+                    });
+                }
+            });
+    }
+
     fn dock(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.dock.tab, DockTab::Tasks, "Tasks");
             ui.selectable_value(&mut self.dock.tab, DockTab::Properties, "Properties");
             ui.selectable_value(&mut self.dock.tab, DockTab::Headers, "Headers");
+            ui.selectable_value(&mut self.dock.tab, DockTab::EventLog, "Event log");
         });
         ui.separator();
+        match self.dock.tab {
+            DockTab::Tasks => {
+                for command in self.tasks.ui(ui) {
+                    self.core.send(command);
+                }
+                return;
+            }
+            DockTab::EventLog => {
+                self.event_log(ui);
+                return;
+            }
+            DockTab::Properties | DockTab::Headers => {}
+        }
         let Some(key) = self.dock.key.clone() else {
             ui.weak("Select a single file to see its details.");
             return;
@@ -994,8 +1140,8 @@ impl App {
                 return;
             }
             Some(Ok(head)) => match self.dock.tab {
-                DockTab::Properties => head.properties(&key),
                 DockTab::Headers => head.headers.clone(),
+                DockTab::Properties | DockTab::Tasks | DockTab::EventLog => head.properties(&key),
             },
         };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1146,5 +1292,12 @@ impl eframe::App for App {
 
         self.sync_dock();
         self.dialogs(&ctx);
+        self.file_drops(&ctx);
+        if self.refresh_after_uploads && !self.tasks.uploads_pending() {
+            self.refresh_after_uploads = false;
+            if self.search.results.is_none() {
+                self.refresh_listing();
+            }
+        }
     }
 }

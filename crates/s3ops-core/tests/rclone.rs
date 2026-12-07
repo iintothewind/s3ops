@@ -1,6 +1,7 @@
 //! Integration tests against a local `rclone serve s3` (docs/design.md §12). Skipped with a
 //! message when `rclone` is not on PATH.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -13,6 +14,7 @@ use s3ops_core::events::{Command, Event};
 use s3ops_core::s3::{Matcher, Page, PropValue, S3Session, SearchChunk, UrlStatus};
 use s3ops_core::secrets::{Credentials, seal};
 use s3ops_core::service::CoreHandle;
+use s3ops_core::transfer::{TaskAction, TaskId, TaskState};
 
 const ACCESS_KEY: &str = "s3ops";
 const SECRET_KEY: &str = "s3opssecret";
@@ -20,7 +22,7 @@ const SECRET_KEY: &str = "s3opssecret";
 struct Server {
     child: Child,
     port: u16,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
 }
 
 impl Drop for Server {
@@ -52,11 +54,7 @@ fn serve(seed: impl FnOnce(&Path)) -> Option<Server> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let server = Server {
-        child,
-        port,
-        _root: root,
-    };
+    let server = Server { child, port, root };
     let deadline = Instant::now() + Duration::from_secs(15);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < deadline, "rclone did not start");
@@ -364,4 +362,235 @@ fn next_event(core: &CoreHandle) -> Event {
         assert!(Instant::now() < deadline, "no event");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+// --- uploads (M3) ---------------------------------------------------------------------------
+
+/// Core with an unlocked master-password account (no OS keyring involved).
+fn core_for(server: &Server, settings: Settings) -> CoreHandle {
+    let core = CoreHandle::start(Arc::new(|| {})).unwrap();
+    let mut acc = account(server.port);
+    acc.secret = SecretRef::Master(seal("pw", &Credentials::new(ACCESS_KEY, SECRET_KEY)).unwrap());
+    let account_id = acc.id;
+    core.send(Command::SetAccount { account: acc, settings });
+    assert!(matches!(next_event(&core), Event::NeedMasterPassword { .. }));
+    core.send(Command::Unlock {
+        account_id,
+        password: "pw".into(),
+    });
+    assert!(matches!(next_event(&core), Event::AccountReady { .. }));
+    core
+}
+
+/// rclone serve s3 answers CreateMultipartUpload with a wrong XML root element
+/// (rclone/rclone#10474) that aws-sdk-rust rejects, so these tests stay below the multipart
+/// threshold; multipart uploads are covered by the live AWS test.
+fn upload_settings() -> Settings {
+    let mut s = Settings::default();
+    s.upload.multipart_threshold_mib = 16;
+    s.upload.concurrent_files = 2;
+    s.network.max_retries = 2;
+    s.network.retry_base_ms = 100;
+    s
+}
+
+fn random_file(path: &Path, len: usize) -> Vec<u8> {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut data = vec![0u8; len];
+    let mut x: u32 = len as u32 | 1;
+    for b in &mut data {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *b = x as u8;
+    }
+    fs::write(path, &data).unwrap();
+    data
+}
+
+/// Tracks task states from events until `done` says to stop.
+#[derive(Default)]
+struct Tasks {
+    keys: HashMap<TaskId, String>,
+    states: HashMap<TaskId, TaskState>,
+    errors: HashMap<TaskId, String>,
+    progress: HashMap<TaskId, u64>,
+    max_running: usize,
+}
+
+impl Tasks {
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::TaskAdded(info) => {
+                self.keys.insert(info.id, info.key);
+                self.states.insert(info.id, TaskState::Queued);
+            }
+            Event::TaskState { id, state, error } => {
+                self.states.insert(id, state);
+                if let Some(e) = error {
+                    self.errors.insert(id, e);
+                }
+                let running = self.states.values().filter(|s| **s == TaskState::Running).count();
+                self.max_running = self.max_running.max(running);
+            }
+            Event::TaskProgress { id, bytes_done, .. } => {
+                self.progress.insert(id, bytes_done);
+            }
+            _ => {}
+        }
+    }
+
+    fn id(&self, key: &str) -> TaskId {
+        *self.keys.iter().find(|(_, k)| *k == key).expect("task exists").0
+    }
+
+    fn state(&self, key: &str) -> Option<TaskState> {
+        self.states.get(&self.id(key)).copied()
+    }
+
+    fn pump_until(&mut self, core: &CoreHandle, secs: u64, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out; states {:?} errors {:?}",
+                self.states,
+                self.errors
+            );
+            match core.try_recv() {
+                Some(e) => self.apply(e),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn all_finished(&self) -> bool {
+        !self.states.is_empty()
+            && self
+                .states
+                .values()
+                .all(|s| matches!(s, TaskState::Completed | TaskState::Failed | TaskState::Cancelled))
+    }
+}
+
+#[test]
+fn uploads_files_and_folders_with_bounded_concurrency() {
+    let Some(server) = serve(|root| fs::create_dir(root.join("up")).unwrap()) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let small = random_file(&local.path().join("small.bin"), 100 * 1024);
+    let big = random_file(&local.path().join("big.bin"), 12 * 1024 * 1024 + 123);
+    let nested = random_file(&local.path().join("相册").join("a b").join("照片 1.jpg"), 7_000);
+    let core = core_for(&server, upload_settings());
+    core.send(Command::EnqueueUploads {
+        bucket: "up".into(),
+        prefix: "in/".into(),
+        paths: vec![
+            local.path().join("small.bin"),
+            local.path().join("big.bin"),
+            local.path().join("相册"),
+        ],
+    });
+
+    let mut tasks = Tasks::default();
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 3 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert!(tasks.max_running <= 2, "ran {} at once", tasks.max_running);
+    assert_eq!(tasks.progress[&tasks.id("in/big.bin")], big.len() as u64);
+
+    let stored = server.root.path().join("up").join("in");
+    assert_eq!(fs::read(stored.join("small.bin")).unwrap(), small);
+    assert_eq!(fs::read(stored.join("big.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(stored.join("相册").join("a b").join("照片 1.jpg")).unwrap(),
+        nested
+    );
+}
+
+#[test]
+fn cancel_pause_resume_and_bandwidth_limit() {
+    let Some(server) = serve(|root| fs::create_dir(root.join("up")).unwrap()) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    random_file(&local.path().join("cancel.bin"), 12 * 1024 * 1024);
+    let paused = random_file(&local.path().join("pause.bin"), 6 * 1024 * 1024);
+    let mut settings = upload_settings();
+    settings.network.upload_limit_kibps = 2048; // 2 MiB/s
+    let core = core_for(&server, settings);
+    let stored = server.root.path().join("up");
+    let enqueue = |name: &str| {
+        core.send(Command::EnqueueUploads {
+            bucket: "up".into(),
+            prefix: String::new(),
+            paths: vec![local.path().join(name)],
+        })
+    };
+    let mut tasks = Tasks::default();
+
+    // Cancel a running upload: no object appears.
+    enqueue("cancel.bin");
+    tasks.pump_until(&core, 30, |t| {
+        t.keys.len() == 1 && t.progress.get(&t.id("cancel.bin")).is_some_and(|b| *b > 0)
+    });
+    core.send(Command::TaskCtl {
+        id: tasks.id("cancel.bin"),
+        action: TaskAction::Cancel,
+    });
+    tasks.pump_until(&core, 30, |t| t.state("cancel.bin") == Some(TaskState::Cancelled));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!stored.join("cancel.bin").exists());
+
+    // Pause, then resume from zero; the bandwidth limit makes 6 MiB take about 3 s.
+    let started = Instant::now();
+    enqueue("pause.bin");
+    tasks.pump_until(&core, 30, |t| {
+        t.keys.len() == 2 && t.progress.get(&t.id("pause.bin")).is_some_and(|b| *b > 0)
+    });
+    let id = tasks.id("pause.bin");
+    core.send(Command::TaskCtl {
+        id,
+        action: TaskAction::Pause,
+    });
+    tasks.pump_until(&core, 30, |t| t.state("pause.bin") == Some(TaskState::Paused));
+    let resumed = Instant::now();
+    core.send(Command::TaskCtl {
+        id,
+        action: TaskAction::Resume,
+    });
+    tasks.pump_until(&core, 60, |t| t.state("pause.bin") == Some(TaskState::Completed));
+    assert!(
+        resumed.elapsed() >= Duration::from_millis(2500),
+        "limit ignored: {:?}",
+        resumed.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(fs::read(stored.join("pause.bin")).unwrap(), paused);
+}
+
+#[test]
+fn upload_to_missing_bucket_fails_with_error() {
+    let Some(server) = serve(|root| fs::create_dir(root.join("up")).unwrap()) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    random_file(&local.path().join("x.bin"), 10);
+    let core = core_for(&server, upload_settings());
+    core.send(Command::EnqueueUploads {
+        bucket: "missing".into(),
+        prefix: String::new(),
+        paths: vec![local.path().join("x.bin")],
+    });
+    let mut tasks = Tasks::default();
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 1 && t.all_finished());
+    assert_eq!(tasks.state("x.bin"), Some(TaskState::Failed));
+    assert!(!tasks.errors[&tasks.id("x.bin")].is_empty());
+
+    core.send(Command::TaskCtl {
+        id: tasks.id("x.bin"),
+        action: TaskAction::Retry,
+    });
+    tasks.pump_until(&core, 30, |t| t.state("x.bin") == Some(TaskState::Queued));
+    tasks.pump_until(&core, 60, |t| t.state("x.bin") == Some(TaskState::Failed));
 }
