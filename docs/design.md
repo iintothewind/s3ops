@@ -196,7 +196,7 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 
 - Key encoded with `percent-encoding`, keeping `/` unencoded.
 - Virtual-host: `https://<bucket>.s3.<region>.amazonaws.com/<key>`; path-style: `<scheme>://<endpoint>/<bucket>/<key>`.
-- Public check: anonymous `reqwest::Client::head`, timeout 10 s, concurrency 8; 200 → Public, 403 → Not public, other → error text.
+- Public check: anonymous `reqwest::Client::head`, timeout 10 s, concurrency 8; `UrlStatus::Public` on 2xx, `NotPublic` on 403, `Error(text)` otherwise; the GUI shows "Public" or "Blocked" (403 and errors alike, reason on hover). The status bar shows the URL and status of the single selected file, loaded with the same `WebUrls` command (cancelled when the selection changes).
 - Object details (FIL-6): HeadObject is presigned and sent with `reqwest`, so the Headers tab shows the raw response headers; the Properties tab is parsed from them (missing `x-amz-storage-class` = `STANDARD`, `x-amz-meta-*` = user metadata).
 - Presign: `client.get_object().bucket(b).key(k).presigned(PresigningConfig::expires_in(d))`, default `general.presign_expiry_s`, max 604800 s.
 

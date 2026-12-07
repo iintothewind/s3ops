@@ -77,7 +77,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
   - Mode B "recursive search" under the current prefix: server-side listing without delimiter plus client-side match on the key; supports substring and `*`/`?` wildcards; results stream into the table with the full key shown; cancellable; shows count scanned / matched; stops automatically at `general.search_max_results` matches (default 10000, configurable via SET-1) with message "Result limit reached — refine the pattern".
 
   AC: searching `*.mp4` under a prefix returns exactly the `.mp4` keys below it.
-- **FIL-5 Web URL** (Ctrl+U on selection). For each selected object produce the public URL `https://<bucket>.s3.<region>.amazonaws.com/<url-encoded key>` (virtual-host style), or `https://<endpoint>/<bucket>/<key>` for path-style accounts. Public accessibility is checked with an anonymous `HEAD` on that URL: 200 → "Public", 403 → "Not public". The dialog lists URL + status with a "Copy all" button; for non-public objects it offers "Generate presigned URL" with expiry (default 1 h via `general.presign_expiry_s`, max 7 days). AC: a presigned URL downloads the object with an anonymous HTTP client.
+- **FIL-5 Web URL** (Ctrl+U on selection). For each selected object produce the public URL `https://<bucket>.s3.<region>.amazonaws.com/<url-encoded key>` (virtual-host style), or `https://<endpoint>/<bucket>/<key>` for path-style accounts. Public accessibility is checked with an anonymous `HEAD` on that URL: a 2xx response → "Public"; anything else (403, other status, network error) → "Blocked", with the reason on hover. The same status is shown in the status bar for a single selected file. The dialog lists URL + status with a "Copy all" button; for non-public objects it offers "Generate presigned URL" with expiry (default 1 h via `general.presign_expiry_s`, max 7 days). AC: a presigned URL downloads the object with an anonymous HTTP client.
 - **FIL-6 Object details.** Bottom-dock tabs Properties (key, size, ETag, last modified, storage class, content-type, user metadata from HeadObject) and Headers (raw HeadObject headers). Read-only. AC: values match HeadObject.
 
 ### 3.4 Transfers
@@ -171,7 +171,7 @@ Dialogs:
 | Edit Account | Add / Edit in Manage Accounts; Accounts → Add new account… (Ctrl+Alt+N) | ACC-1 fields; Test connection (ACC-5) |
 | Unlock | First use of a master-password account | Master password field; "Wrong password" on failure |
 | Bucket Properties | Buckets → Properties… (Ctrl+P) | BKT-2 fields, one row each |
-| Web URLs | Files → Generate Web URLs… (Ctrl+U) | URL + Public/Not public per object; Copy all; Generate presigned URL + expiry |
+| Web URLs | Files → Generate Web URLs… (Ctrl+U) | URL + Public/Blocked per object; Copy all; Generate presigned URL + expiry |
 | Options | Tools → Options | SET-1 tabs General / Upload / Download / Network |
 | Conflict prompt | Transfer conflict (TRF-9) | Path; Overwrite / Skip / Rename; Apply to all |
 

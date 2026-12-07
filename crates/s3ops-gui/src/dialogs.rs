@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
 const OK: Color32 = Color32::from_rgb(60, 170, 80);
+/// Private objects are normal, so "Blocked" is a caution colour, not the error red.
+const BLOCKED: Color32 = Color32::from_rgb(230, 160, 40);
 
 fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
@@ -518,6 +520,25 @@ impl BucketPropsDialog {
 
 // ---------------------------------------------------------------------------------------------
 
+/// FIL-5 anonymous access: "Public" when the plain URL opens without credentials, otherwise
+/// "Blocked" with the reason (HTTP status or error) on hover.
+pub fn url_access_label(ui: &mut egui::Ui, status: &UrlStatus) {
+    match status {
+        UrlStatus::Public => {
+            ui.label(RichText::new("Public").color(OK))
+                .on_hover_text("Opens without credentials");
+        }
+        UrlStatus::NotPublic => {
+            ui.label(RichText::new("Blocked").color(BLOCKED))
+                .on_hover_text("HTTP 403 Forbidden: anonymous access is not allowed");
+        }
+        UrlStatus::Error(e) => {
+            ui.label(RichText::new("Blocked").color(BLOCKED))
+                .on_hover_text(e.as_str());
+        }
+    }
+}
+
 pub struct WebUrlRow {
     pub info: UrlInfo,
     pub presign_req: Option<ReqId>,
@@ -565,13 +586,7 @@ impl WebUrlsDialog {
                         for (index, row) in rows.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.strong(&row.info.key);
-                                match &row.info.status {
-                                    UrlStatus::Public => ui.label(RichText::new("Public").color(OK)),
-                                    UrlStatus::NotPublic => ui.label("Not public"),
-                                    UrlStatus::Error(e) => {
-                                        ui.label(RichText::new(format!("Check failed: {e}")).color(ERROR))
-                                    }
-                                };
+                                url_access_label(ui, &row.info.status);
                                 if row.info.status != UrlStatus::Public {
                                     if row.presign_req.is_some() {
                                         ui.spinner();

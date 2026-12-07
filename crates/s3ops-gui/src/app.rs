@@ -6,7 +6,7 @@ use s3ops_core::events::{Command, Event, ReqId};
 use s3ops_core::format::{human_size, local_time};
 use s3ops_core::platform::secret_backend_available;
 use s3ops_core::redact::SecretString;
-use s3ops_core::s3::{BucketInfo, ObjectHead, parent_prefix, parse_location};
+use s3ops_core::s3::{BucketInfo, ObjectHead, UrlInfo, parent_prefix, parse_location};
 use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
 use s3ops_core::service::CoreHandle;
 use s3ops_core::transfer::{LogLevel, TaskKind, TaskState};
@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::dialogs::{
     BucketPropsDialog, ConfirmDelete, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock, UnlockAction,
-    WebUrlRow, WebUrlsAction, WebUrlsDialog,
+    WebUrlRow, WebUrlsAction, WebUrlsDialog, url_access_label,
 };
 use crate::file_table::{FileTable, RowKind};
 use crate::listing::PagedListing;
@@ -112,12 +112,15 @@ struct LogLine {
     message: String,
 }
 
-/// Bottom dock with object details of the single selected file (FIL-6).
+/// Bottom dock with object details of the single selected file (FIL-6), plus that file's web
+/// URL and public status for the status bar (FIL-5).
 struct Dock {
     tab: DockTab,
     key: Option<String>,
     req_id: Option<ReqId>,
     result: Option<Result<ObjectHead, String>>,
+    url_req: Option<ReqId>,
+    url: Option<Result<UrlInfo, String>>,
 }
 
 pub struct App {
@@ -176,6 +179,8 @@ impl App {
                 key: None,
                 req_id: None,
                 result: None,
+                url_req: None,
+                url: None,
             },
             tasks: Tasks::default(),
             log: VecDeque::new(),
@@ -480,16 +485,31 @@ impl App {
         if key == self.dock.key {
             return;
         }
-        if let Some(req_id) = self.dock.req_id.take() {
+        for req_id in [self.dock.req_id.take(), self.dock.url_req.take()]
+            .into_iter()
+            .flatten()
+        {
             self.core.send(Command::CancelRequest { req_id });
         }
         self.dock.result = None;
+        self.dock.url = None;
         self.dock.key = key.clone();
         if let (Some(key), Some(l)) = (key, &self.listing) {
             let bucket = l.bucket.clone();
             let req_id = self.req_id();
             self.dock.req_id = Some(req_id);
-            self.core.send(Command::HeadObject { req_id, bucket, key });
+            self.core.send(Command::HeadObject {
+                req_id,
+                bucket: bucket.clone(),
+                key: key.clone(),
+            });
+            let req_id = self.req_id();
+            self.dock.url_req = Some(req_id);
+            self.core.send(Command::WebUrls {
+                req_id,
+                bucket,
+                keys: vec![key],
+            });
         }
     }
 
@@ -661,6 +681,12 @@ impl App {
                         self.dock.req_id = None;
                         self.dock.result = Some(result);
                     }
+                }
+                Event::WebUrls { req_id, result } if self.dock.url_req == Some(req_id) => {
+                    self.dock.url_req = None;
+                    let first =
+                        result.and_then(|urls| urls.into_iter().next().ok_or_else(|| "no URL returned".to_owned()));
+                    self.dock.url = Some(first);
                 }
                 Event::WebUrls { req_id, result } => {
                     if let Some(d) = self.dialogs.web_urls.as_mut().filter(|d| d.req_id == req_id) {
@@ -1228,6 +1254,7 @@ impl App {
                     ui.label(RichText::new(format!("{} — error", a.name)).color(ERROR))
                 }
             };
+            self.url_status(ui);
             if let Some(m) = &self.message {
                 ui.separator();
                 ui.label(RichText::new(m).color(ERROR));
@@ -1236,6 +1263,31 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Web URL and public status of the single selected file (FIL-5), loaded in the background.
+    fn url_status(&self, ui: &mut egui::Ui) {
+        if self.dock.key.is_none() {
+            return;
+        }
+        ui.separator();
+        match &self.dock.url {
+            None => {
+                ui.spinner();
+                ui.weak("Loading web URL…");
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Web URL: {e}")).color(ERROR));
+            }
+            Some(Ok(info)) => {
+                if ui.small_button("Copy").on_hover_text("Copy the web URL").clicked() {
+                    ui.ctx().copy_text(info.url.clone());
+                }
+                url_access_label(ui, &info.status);
+                ui.add(egui::Label::new(RichText::new(&info.url).monospace()).truncate())
+                    .on_hover_text(&info.url);
+            }
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {

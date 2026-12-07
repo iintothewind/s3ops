@@ -2,6 +2,25 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.2.0 — 2026-12-07
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.2.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc, X11 / Wayland) | `s3ops-v0.2.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icon; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.2.0-macos-aarch64.zip`: `s3ops.app` |
+
+### New
+
+- The status bar shows the web URL of the selected file, with a Copy button and its anonymous access status, loaded in the background.
+
+### Changed
+
+- Anonymous access is shown as **Public** when the web URL opens without credentials and **Blocked** otherwise (403, other responses and network errors alike); hover for the reason. Same wording in the Web URLs dialog.
+- macOS builds are Apple silicon only; there is no Intel (x86_64) package any more.
+
 ## v0.1.0 — 2026-12-07
 
 First release of s3ops, a desktop client for Amazon S3 and S3-compatible storage modeled on S3 Browser.
