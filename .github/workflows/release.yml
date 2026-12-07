@@ -3,7 +3,7 @@
 #
 #   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
 #   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
-#   macOS    s3ops-<ver>-macos-<arch>.zip     s3ops.app (macOS 12+), aarch64 and x86_64
+#   macOS    s3ops-<ver>-macos-aarch64.zip    s3ops.app (macOS 12+, Apple silicon)
 name: Release
 
 on:
@@ -32,9 +32,6 @@ jobs:
           - name: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
