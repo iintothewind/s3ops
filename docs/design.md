@@ -8,7 +8,7 @@ Crate versions are pinned to the latest stable at implementation time and record
 
 | Area | Crates | Notes |
 |---|---|---|
-| GUI | `eframe`, `egui`, `egui_extras` | Default features (wgpu renderer, `system_fonts`); `TableBuilder` for virtualized rows; drag-and-drop via `RawInput::dropped_files` (FIL-2) |
+| GUI | `eframe`, `egui`, `egui_extras` | Default features (wgpu renderer, `system_fonts`); wgpu adapter `PowerPreference::LowPower` (integrated GPU; presenting from a discrete GPU to an iGPU-composed X11 desktop froze the display), `WGPU_POWER_PREF` overrides; `TableBuilder` for virtualized rows; drag-and-drop via `RawInput::dropped_files` (FIL-2) |
 | Native dialogs | `rfd` | `xdg-portal` feature on Linux (no GTK build dependency) |
 | Async runtime | `tokio` (multi-thread), `tokio-util` | Runtime owned by core on its own threads; `CancellationToken` |
 | S3 | `aws-sdk-s3` (`behavior-version-latest`; config built directly, no `aws-config` credential chain) | SigV4, presigning, `accelerate(true)`, `force_path_style`, `endpoint_url` |

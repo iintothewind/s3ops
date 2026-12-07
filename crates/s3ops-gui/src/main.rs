@@ -33,7 +33,7 @@ fn main() -> eframe::Result {
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
         .expect("the bundled icon is a valid PNG");
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("s3ops")
             .with_app_id("s3ops")
@@ -42,6 +42,14 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };
+    // Prefer the integrated GPU (eframe defaults to HighPerformance). On hybrid-graphics X11
+    // machines the desktop is composed by the iGPU; rendering on the discrete GPU and presenting
+    // across GPUs froze the display. A 2D UI gains nothing from a discrete GPU, and machines
+    // without an iGPU still get theirs. `WGPU_POWER_PREF=high` overrides.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.power_preference =
+            eframe::wgpu::PowerPreference::from_env().unwrap_or(eframe::wgpu::PowerPreference::LowPower);
+    }
     eframe::run_native(
         "s3ops",
         options,
