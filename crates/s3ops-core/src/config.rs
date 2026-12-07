@@ -44,6 +44,44 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accelerate: Option<bool>,
     pub secret: SecretRef,
+    /// Saved folders of this account, in menu order (FIL-8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<Bookmark>,
+}
+
+/// A saved `bucket/prefix` location (FIL-8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub name: String,
+    pub bucket: String,
+    /// `""` for the bucket root, otherwise ends with `/`.
+    pub prefix: String,
+}
+
+impl Bookmark {
+    /// Named after the folder: the last prefix segment, or the bucket for its root.
+    pub fn new(bucket: &str, prefix: &str) -> Self {
+        Self {
+            name: default_bookmark_name(bucket, prefix),
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+        }
+    }
+
+    /// `bucket/prefix`, as typed into the path bar.
+    pub fn location(&self) -> String {
+        format!("{}/{}", self.bucket, self.prefix)
+    }
+}
+
+pub fn default_bookmark_name(bucket: &str, prefix: &str) -> String {
+    prefix
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(bucket)
+        .to_owned()
 }
 
 impl Account {
@@ -59,7 +97,24 @@ impl Account {
             path_style: kind == AccountKind::S3Compatible,
             accelerate: None,
             secret: SecretRef::Keyring,
+            bookmarks: Vec::new(),
         }
+    }
+
+    pub fn is_bookmarked(&self, bucket: &str, prefix: &str) -> bool {
+        self.bookmarks.iter().any(|b| b.bucket == bucket && b.prefix == prefix)
+    }
+
+    /// Adds a bookmark for the location, or removes it when one exists. Returns whether the
+    /// location is bookmarked afterwards.
+    pub fn toggle_bookmark(&mut self, bucket: &str, prefix: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| !(b.bucket == bucket && b.prefix == prefix));
+        if self.bookmarks.len() < before {
+            return false;
+        }
+        self.bookmarks.push(Bookmark::new(bucket, prefix));
+        true
     }
 
     pub fn uses_acceleration(&self, settings: &Settings) -> bool {
@@ -453,7 +508,15 @@ mod tests {
         settings.upload.use_acceleration = true;
         settings.download.default_dir = Some(std::env::temp_dir().join("s3ops downloads 下载"));
 
-        let aws = Account::new("AWS prod", AccountKind::AmazonS3);
+        let mut aws = Account::new("AWS prod", AccountKind::AmazonS3);
+        aws.bookmarks = vec![
+            Bookmark::new("acrotech-images", ""),
+            Bookmark {
+                name: "视频 2026".into(),
+                bucket: "acrotech-images".into(),
+                prefix: "a/content/video/".into(),
+            },
+        ];
         let mut minio = Account::new("MinIO 本地", AccountKind::S3Compatible);
         minio.endpoint = "127.0.0.1:9000".into();
         minio.region = "local".into();
@@ -543,5 +606,33 @@ mod tests {
         assert!(account.uses_acceleration(&settings));
         account.accelerate = Some(false);
         assert!(!account.uses_acceleration(&settings));
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_are_named_after_the_folder() {
+        let mut a = Account::new("a", AccountKind::AmazonS3);
+        assert!(a.toggle_bookmark("b", "x/video/"));
+        assert!(a.toggle_bookmark("b", ""));
+        assert!(a.is_bookmarked("b", "x/video/"));
+        assert!(!a.is_bookmarked("b", "x/"));
+        let names: Vec<&str> = a.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["video", "b"]);
+        assert_eq!(a.bookmarks[0].location(), "b/x/video/");
+        // Toggling again removes it and keeps the others in order.
+        assert!(!a.toggle_bookmark("b", "x/video/"));
+        assert_eq!(a.bookmarks, [Bookmark::new("b", "")]);
+    }
+
+    #[test]
+    fn configs_without_bookmarks_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("config.toml"));
+        let mut config = sample_config();
+        for a in &mut config.accounts {
+            a.bookmarks.clear();
+        }
+        store.save(&config).unwrap();
+        assert!(!fs::read_to_string(store.path()).unwrap().contains("bookmarks"));
+        assert_eq!(store.load().unwrap(), config);
     }
 }

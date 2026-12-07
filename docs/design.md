@@ -143,6 +143,11 @@ storage = "keyring"             # | "master"
 # salt = "…"
 # nonce = "…"
 # ciphertext = "…"              # sealed JSON {access_key, secret_key}
+
+[[accounts.bookmarks]]          # FIL-8; omitted when the account has none
+name = "clips"
+bucket = "acrotech-images"
+prefix = "a/content/video/clips/"   # "" = bucket root
 ```
 
 - **Keyring mode** (default): service `s3ops`, user `<account uuid>`, value JSON `{"access_key": …, "secret_key": …}`.
@@ -293,11 +298,12 @@ CREATE TABLE chunks (
 
 eframe ≥ 0.37 API: `App::ui(&mut self, ui, frame)`, panels via `egui::Panel::{top, bottom, left}` and `egui::CentralPanel`, dialogs via `egui::Modal`. Renderer: eframe default (wgpu).
 
-- `Panel::top` — menu bar (Accounts, Buckets, Files, Tools, Help).
-- `Panel::left` — bucket tree (resizable).
+- `Panel::top` — menu bar (Accounts, Buckets, Files, Bookmarks, Tools, Help).
+- `Panel::left` — Bookmarks section (active account, collapsible) above the bucket tree (resizable).
 - `Panel::bottom` — dock (resizable): Tasks, Properties, Headers, Event log as selectable-label tabs.
-- `CentralPanel` — path bar, search box, file table, pager bar (FIL-7), toolbar, status line.
-- Keyboard: F5 refresh, Ctrl+U web URLs, Ctrl+P properties, Enter open, Backspace parent, Ctrl+A select all, Ctrl+F focus search. Shortcuts use `egui::Modifiers::COMMAND`, so Ctrl maps to Cmd on macOS (NFR-7).
+- `CentralPanel` — path bar with the ☆/★ bookmark toggle, search box, file table, pager bar (FIL-7), toolbar, status line.
+- Bookmarks (FIL-8) are GUI-only: `Account::bookmarks`, edited through `Account::toggle_bookmark` and the Manage Bookmarks dialog, saved with `ConfigStore::save` right away (reverted in memory if the save fails). Edit Account starts from the stored account, so editing an account keeps its bookmarks.
+- Keyboard: F5 refresh, Ctrl+U web URLs, Ctrl+P properties, Enter open, Backspace parent, Ctrl+A select all, Ctrl+F focus search, Ctrl+D bookmark / unbookmark the listed folder. Shortcuts use `egui::Modifiers::COMMAND`, so Ctrl maps to Cmd on macOS (NFR-7).
 - Fonts (NFR-6): eframe's default `system_fonts` feature (`egui_system_font_provider`) asks the OS for a font covering any glyph egui's bundled fonts lack, through DirectWrite (Windows), CoreText (macOS) and fontconfig (Linux). No font paths are hard-coded.
 
 ## 10a. Platform abstraction (NFR-4, NFR-7)

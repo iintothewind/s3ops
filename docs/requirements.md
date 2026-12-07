@@ -14,7 +14,7 @@ Storage back ends: AWS S3 (all regions) and S3-compatible endpoints (custom endp
 
 In scope: account management; read-only bucket browsing and properties; object listing, upload, download, search and web URLs; a transfer queue with parallel, multipart/accelerated uploads and multi-threaded, resumable downloads.
 
-Out of scope: bucket create/delete and any bucket configuration writes, ACL/policy editing, CloudFront, IAM, object versions, bookmarks, mounting as a drive.
+Out of scope: bucket create/delete and any bucket configuration writes, ACL/policy editing, CloudFront, IAM, object versions, mounting as a drive.
 
 ## 2. Glossary
 
@@ -70,6 +70,14 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
   - Sorting and the mode-A filter (FIL-4) apply to the current page only; a tooltip states this.
 
   AC: opening a prefix with ≥ 1,000,000 keys shows page 1 within one request round trip; UI frame time stays < 50 ms during loads; navigating away cancels in-flight requests.
+- **FIL-8 Bookmarks.** Folder locations (`bucket/prefix`) can be bookmarked per account so deep prefixes open in one click.
+  - Toggle: a ☆/★ button at the right of the path bar and Ctrl+D (Cmd+D on macOS) add a bookmark for the listed folder, or remove it when it exists. Bookmarks → "Bookmark this folder" / "Remove bookmark" does the same.
+  - Open: the Bookmarks menu and a "Bookmarks" section above the bucket list show the active account's bookmarks (hover shows `bucket/prefix`); one click lists that folder.
+  - Manage: Bookmarks → Manage bookmarks… renames, reorders and deletes; changes apply on Save, Cancel discards them.
+  - A new bookmark is named after the folder (last prefix segment, or the bucket for its root); a blank name falls back to that.
+  - Bookmarks are stored in `config.toml` with their account, survive restarts and are removed with the account. No S3 request is made until a bookmark is opened.
+
+  AC: bookmarking `p/a/b/c/`, restarting the app and clicking the bookmark lists `p/a/b/c/`; pressing Ctrl+D there again removes it.
 - **FIL-2 Upload.** Toolbar `Upload ▾` → "Files…" / "Folder…", plus drag-and-drop from the OS file manager onto the file list. Uploads go into the current prefix preserving relative folder structure; each file is one task in the queue. AC: uploading folder `a/` containing `b/c.txt` into prefix `p/` creates key `p/a/b/c.txt`.
 - **FIL-3 Download.** Selected files and folders (folders expanded recursively) → choose a local target directory → one task per object, preserving relative paths under the selection root. Folder expansion is paged in the background (tasks appear as pages arrive) so a huge folder never blocks the UI. AC: downloading folder `p/a/` to `D:\x` creates `D:\x\a\b\c.txt`.
 - **FIL-4 Search.** A text box over the file list with two modes:
@@ -140,7 +148,7 @@ Main window (mirrors S3 Browser):
 
 ```
 +----------------------------------------------------------------------------------+
-| Accounts  Buckets  Files  Tools  Help                                            |
+| Accounts  Buckets  Files  Bookmarks  Tools  Help                                 |
 +------------------------+---------------------------------------------------------+
 | [Refresh]              | Path: [ acrotech-images/<uuid>/content/video/        ] |
 |                        | Search: [__________] (o) filter page  ( ) recursive     |
@@ -172,6 +180,7 @@ Dialogs:
 | Unlock | First use of a master-password account | Master password field; "Wrong password" on failure |
 | Bucket Properties | Buckets → Properties… (Ctrl+P) | BKT-2 fields, one row each |
 | Web URLs | Files → Generate Web URLs… (Ctrl+U) | URL + Public/Blocked per object; Copy all; Generate presigned URL + expiry |
+| Manage Bookmarks | Bookmarks → Manage bookmarks… | Name / `bucket/prefix` per bookmark; ↑ ↓ ✕; Save / Cancel |
 | Options | Tools → Options | SET-1 tabs General / Upload / Download / Network |
 | Conflict prompt | Transfer conflict (TRF-9) | Path; Overwrite / Skip / Rename; Apply to all |
 
@@ -182,6 +191,7 @@ Dialogs:
 | Accounts: add / edit / remove | ACC-1, ACC-2, ACC-3, ACC-4, ACC-5, ACC-6 |
 | Buckets: read-only list, properties | BKT-1, BKT-2, BKT-3 |
 | Files: list, upload, download, search, web URL | FIL-1, FIL-2, FIL-3, FIL-4, FIL-5, FIL-6 |
+| Folder bookmarks | FIL-8 |
 | Upload: multiple files, accelerated, parallel | FIL-2, TRF-2, TRF-3, TRF-10 |
 | Download: multi-file queue, multi-threaded, resumable | TRF-4, TRF-5, TRF-6 |
 | Transfer queue, retries, progress, conflicts | TRF-1, TRF-7, TRF-8, TRF-9 |

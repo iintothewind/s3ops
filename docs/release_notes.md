@@ -2,6 +2,24 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.3.0 — 2026-12-07
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.3.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.3.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icons; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.3.0-macos-aarch64.zip`: `s3ops.app` |
+
+### New
+
+- **Folder bookmarks.** Press ☆ at the right of the path bar (or Ctrl+D / Cmd+D) to bookmark the folder you are in; press it again to remove the bookmark. Bookmarks appear above the bucket list and in the new Bookmarks menu, and open the folder in one click. Bookmarks → Manage bookmarks… renames, reorders and deletes them. Bookmarks belong to the account and are kept across restarts.
+
+### Note
+
+- Bookmarks are stored in `config.toml`. Older s3ops versions ignore them and drop them if they save the configuration, so do not go back to v0.2.x after adding bookmarks.
+
 ## v0.2.3 — 2026-12-07
 
 ### Downloads

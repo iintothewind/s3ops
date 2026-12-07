@@ -1,7 +1,7 @@
 //! Main window (docs/requirements.md §5): menu bar, bucket tree, path bar, file table, pager.
 
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
-use s3ops_core::config::{Account, Config, ConfigStore};
+use s3ops_core::config::{Account, Bookmark, Config, ConfigStore};
 use s3ops_core::events::{Command, Event, ReqId};
 use s3ops_core::format::{human_size, local_time};
 use s3ops_core::platform::secret_backend_available;
@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use crate::bookmarks::{BookmarksAction, BookmarksDialog};
 use crate::dialogs::{
     BucketPropsDialog, ConfirmDelete, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock, UnlockAction,
     WebUrlRow, WebUrlsAction, WebUrlsDialog, url_access_label,
@@ -60,6 +61,7 @@ struct Dialogs {
     web_urls: Option<WebUrlsDialog>,
     options: Option<OptionsDialog>,
     conflict: Option<ConflictDialog>,
+    bookmarks: Option<BookmarksDialog>,
 }
 
 impl Dialogs {
@@ -72,6 +74,7 @@ impl Dialogs {
             || self.web_urls.is_some()
             || self.options.is_some()
             || self.conflict.is_some()
+            || self.bookmarks.is_some()
     }
 }
 
@@ -403,6 +406,51 @@ impl App {
         }
         self.listing = Some(listing);
         self.sync_table();
+    }
+
+    // --- bookmarks (FIL-8) ---------------------------------------------------------------------
+
+    fn bookmarks(&self) -> &[Bookmark] {
+        self.active_account().map_or(&[], |a| a.bookmarks.as_slice())
+    }
+
+    fn current_bookmarked(&self) -> bool {
+        match (self.active_account(), &self.listing) {
+            (Some(a), Some(l)) => a.is_bookmarked(&l.bucket, &l.prefix),
+            _ => false,
+        }
+    }
+
+    /// Bookmarks the listed folder, or removes its bookmark; saved immediately.
+    fn toggle_bookmark(&mut self) {
+        let (Some(id), Some(l)) = (self.active, &self.listing) else {
+            return;
+        };
+        let (bucket, prefix) = (l.bucket.clone(), l.prefix.clone());
+        self.update_bookmarks(id, |a| {
+            a.toggle_bookmark(&bucket, &prefix);
+        });
+    }
+
+    /// Applies `change` to the account's bookmarks and saves; reverts if saving fails.
+    fn update_bookmarks(&mut self, id: Uuid, change: impl FnOnce(&mut Account)) {
+        let Some(account) = self.config.accounts.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        let before = account.bookmarks.clone();
+        change(account);
+        if let Err(e) = self.save_config() {
+            if let Some(account) = self.config.accounts.iter_mut().find(|a| a.id == id) {
+                account.bookmarks = before;
+            }
+            self.message = Some(format!("Could not save bookmarks: {e}"));
+        }
+    }
+
+    fn open_bookmark(&mut self, bookmark: &Bookmark) {
+        if matches!(self.status, AccountStatus::Ready) {
+            self.navigate(bookmark.bucket.clone(), bookmark.prefix.clone());
+        }
     }
 
     fn goto_page(&mut self, index: usize) {
@@ -791,6 +839,9 @@ impl App {
         if consume(shortcut(Modifiers::COMMAND, Key::F)) {
             self.search.focus = true;
         }
+        if consume(shortcut(Modifiers::COMMAND, Key::D)) {
+            self.toggle_bookmark();
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -894,6 +945,41 @@ impl App {
                     self.search.focus = true;
                 }
             });
+            ui.menu_button("Bookmarks", |ui| {
+                let toggle = ui.ctx().format_shortcut(&shortcut(Modifiers::COMMAND, Key::D));
+                let label = if self.current_bookmarked() {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark this folder"
+                };
+                if ui
+                    .add_enabled(self.listing.is_some(), egui::Button::new(label).shortcut_text(toggle))
+                    .clicked()
+                {
+                    self.toggle_bookmark();
+                }
+                if ui
+                    .add_enabled(self.active.is_some(), egui::Button::new("Manage bookmarks…"))
+                    .clicked()
+                    && let Some(a) = self.active_account()
+                {
+                    self.dialogs.bookmarks = Some(BookmarksDialog::new(a.name.clone(), &a.bookmarks));
+                }
+                let bookmarks = self.bookmarks().to_vec();
+                if !bookmarks.is_empty() {
+                    ui.separator();
+                }
+                let ready = matches!(self.status, AccountStatus::Ready);
+                for b in &bookmarks {
+                    if ui
+                        .add_enabled(ready, egui::Button::new(format!("★ {}", b.name)))
+                        .on_hover_text(b.location())
+                        .clicked()
+                    {
+                        self.open_bookmark(b);
+                    }
+                }
+            });
             ui.menu_button("Tools", |ui| {
                 if ui.button("Options…").clicked() {
                     self.dialogs.options = Some(OptionsDialog::new(&self.config.settings));
@@ -950,6 +1036,29 @@ impl App {
             }
             AccountStatus::Ready => {}
         }
+        let bookmarks = self.bookmarks().to_vec();
+        if !bookmarks.is_empty() {
+            let here = self.listing.as_ref().map(|l| (l.bucket.clone(), l.prefix.clone()));
+            let mut open = None;
+            egui::CollapsingHeader::new("Bookmarks")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for b in &bookmarks {
+                        let selected = here.as_ref().is_some_and(|(bk, p)| *bk == b.bucket && *p == b.prefix);
+                        if ui
+                            .selectable_label(selected, format!("★ {}", b.name))
+                            .on_hover_text(b.location())
+                            .clicked()
+                        {
+                            open = Some(b.clone());
+                        }
+                    }
+                });
+            ui.separator();
+            if let Some(b) = open {
+                self.open_bookmark(&b);
+            }
+        }
         if let Some(e) = &self.buckets_error {
             ui.label(RichText::new(e).color(ERROR));
         }
@@ -970,13 +1079,32 @@ impl App {
 
     fn file_pane(&mut self, ui: &mut egui::Ui) {
         // Path bar.
+        let bookmarked = self.current_bookmarked();
+        let mut toggle = false;
         ui.horizontal(|ui| {
             ui.label("Path:");
-            let response = ui.add(
-                TextEdit::singleline(&mut self.path_text)
-                    .hint_text("bucket/prefix/")
-                    .desired_width(f32::INFINITY),
-            );
+            let star = ui.ctx().format_shortcut(&shortcut(Modifiers::COMMAND, Key::D));
+            let (icon, tip) = if bookmarked {
+                ("★", format!("Remove bookmark ({star})"))
+            } else {
+                ("☆", format!("Bookmark this folder ({star})"))
+            };
+            let response = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.listing.is_some(), egui::Button::new(icon))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        toggle = true;
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.path_text)
+                            .hint_text("bucket/prefix/")
+                            .desired_width(f32::INFINITY),
+                    )
+                })
+                .inner;
             if response.lost_focus() {
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some((bucket, prefix)) = parse_location(&self.path_text) {
@@ -987,6 +1115,9 @@ impl App {
                 }
             }
         });
+        if toggle {
+            self.toggle_bookmark();
+        }
         if self.listing.is_some() {
             self.search_bar(ui);
         }
@@ -1353,6 +1484,18 @@ impl App {
             let req_id = props.req_id;
             self.dialogs.bucket_props = None;
             self.core.send(Command::CancelRequest { req_id });
+        }
+        if let Some(dialog) = self.dialogs.bookmarks.as_mut() {
+            match dialog.ui(ctx) {
+                Some(BookmarksAction::Save(bookmarks)) => {
+                    self.dialogs.bookmarks = None;
+                    if let Some(id) = self.active {
+                        self.update_bookmarks(id, |a| a.bookmarks = bookmarks);
+                    }
+                }
+                Some(BookmarksAction::Cancel) => self.dialogs.bookmarks = None,
+                None => {}
+            }
         }
         if let Some(options) = self.dialogs.options.as_mut() {
             match options.ui(ctx) {
