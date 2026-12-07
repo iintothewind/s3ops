@@ -2,6 +2,20 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.2.1 — 2026-12-07
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.2.1-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.2.1-linux-x86_64.tar.gz`: binary, `.desktop` entry, icon; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.2.1-macos-aarch64.zip`: `s3ops.app` |
+
+### Fixed
+
+- Linux: the v0.2.0 binary required glibc 2.43 and failed to start on most distributions (`GLIBC_2.43' not found`). It is now built against glibc 2.17 and runs on CentOS/RHEL 7, Ubuntu 14.04, Debian 8 and every newer glibc distribution. No other changes.
+
 ## v0.2.0 — 2026-12-07
 
 ### Downloads

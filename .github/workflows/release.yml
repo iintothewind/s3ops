@@ -83,7 +83,16 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          cargo build --release --locked -p s3ops-gui --target ${{ matrix.target }}
+          # A glibc binary runs only on glibc >= the one it was linked against. cargo-zigbuild
+          # links against glibc 2.17 (Rust std's minimum) whatever the runner has.
+          python3 -m venv /tmp/zig
+          /tmp/zig/bin/pip install --quiet ziglang==0.17.1 cargo-zigbuild==0.24.1
+          export PATH="/tmp/zig/bin:$PATH"
+          cargo zigbuild --release --locked -p s3ops-gui --target ${{ matrix.target }}.2.17
+          # Fail if the binary still needs a newer glibc than 2.17.
+          need="$(objdump -T target/${{ matrix.target }}/release/s3ops | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+          echo "requires glibc $need"
+          test "$(printf '%s\n2.17\n' "$need" | sort -V | tail -1)" = "2.17"
           mkdir -p "stage/$PACKAGE" dist
           cp target/${{ matrix.target }}/release/s3ops packaging/linux/s3ops.desktop packaging/linux/install.sh "stage/$PACKAGE/"
           cp assets/icon.png "stage/$PACKAGE/s3ops.png"

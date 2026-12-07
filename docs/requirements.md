@@ -7,7 +7,7 @@ s3ops is a desktop GUI client for Amazon S3 and S3-compatible object storage, mo
 | Platform | Minimum | Architectures | Notes |
 |---|---|---|---|
 | Windows | Windows 10 | x86_64 | |
-| Linux | glibc-based distributions | x86_64 | X11 and Wayland |
+| Linux | glibc 2.17+ (e.g. CentOS/RHEL 7, Ubuntu 14.04, Debian 8 or newer) | x86_64 | X11 and Wayland |
 | macOS | macOS 12 | aarch64 (Apple silicon) | |
 
 Storage back ends: AWS S3 (all regions) and S3-compatible endpoints (custom endpoint, path-style addressing).
