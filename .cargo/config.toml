@@ -1,0 +1,4 @@
+# Keep debug info out of linked binaries on Linux (macOS dev already defaults to
+# unpacked; Windows MSVC always writes separate .pdb files).
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Csplit-debuginfo=unpacked"]

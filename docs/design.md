@@ -132,18 +132,19 @@ endpoint = "s3.amazonaws.com"
 region = "us-east-1"
 use_tls = true
 path_style = false
-accelerate = false
-secret_storage = "keyring"      # | "master"
+# accelerate = true             # omitted = follow upload.use_acceleration
+
+[accounts.secret]
+storage = "keyring"             # | "master"
 # master mode only (base64):
-# enc_access_key = "…"
-# enc_secret = "…"
 # salt = "…"
 # nonce = "…"
+# ciphertext = "…"              # sealed JSON {access_key, secret_key}
 ```
 
 - **Keyring mode** (default): service `s3ops`, user `<account uuid>`, value JSON `{"access_key": …, "secret_key": …}`.
-- **Master mode**: Argon2id (m = 64 MiB, t = 3, p = 1) → 32-byte key → XChaCha20-Poly1305. The password is held in `Zeroizing<String>` for the session; core emits `NeedMasterPassword` on first use (Unlock dialog). A wrong password causes an AEAD failure → "Wrong password" prompt again.
-- Switching storage mode in Edit Account migrates the secret and deletes the old copy. Remove account (ACC-3) deletes the keyring entry / encrypted fields.
+- **Master mode**: Argon2id (m = 64 MiB, t = 3, p = 1) → 32-byte key → XChaCha20-Poly1305 over the same JSON, with a fresh random salt (16 B) and nonce (24 B) per save; one ciphertext holds both keys, so a nonce is never reused under one key. The password is held in `Zeroizing<String>` for the session; core emits `NeedMasterPassword` on first use (Unlock dialog). A wrong password causes an AEAD failure → "Wrong password" prompt again.
+- Switching storage mode in Edit Account migrates the secret and deletes the old copy only after the new config is saved (`secrets::Obsolete::purge`), so a crash in between never loses the keys. Remove account (ACC-3) deletes the keyring entry / encrypted fields.
 - Config saves are atomic: write `config.toml.tmp`, then rename over `config.toml`.
 - Test connection (ACC-5) builds a temporary client from the unsaved dialog values and runs ListBuckets.
 
@@ -333,6 +334,7 @@ Workflow:
   6. Delete integration-test temp dirs under the OS temp dir matching `s3ops-test-*`.
   7. Print size after and the freed amount.
 - Optional once: `cargo install cargo-sweep`.
+- Containers: the project does not need Docker. If containers are ever run through Kiri (Docker engine in the `kiri` WSL distro), reclaim with `docker system prune`, `docker builder prune -a` and `wsl -d kiri -u root fstrim -av` afterwards, following the [Kiri cleanup guide](https://gist.github.com/iintothewind/07034cea4a89157a821321956d4957f1).
 - Toolchain note: on the development machine cargo lives at `%USERPROFILE%\.cargo\bin` (rustc 1.100.1, `stable-x86_64-pc-windows-msvc`); ensure it is on PATH (in Git Bash: `export PATH="$USERPROFILE/.cargo/bin:$PATH"`).
 
 ## 11. Error handling & logging (LOG-1, NFR-5)
@@ -356,7 +358,7 @@ Each milestone ends with running `scripts/reclaim.ps1` / `scripts/reclaim.sh` (�
 
 | Milestone | Scope | Requirement IDs |
 |---|---|---|
-| M0 | Workspace, profiles and reclaim scripts (§10b), config, secrets, platform module | ACC-6, SET-1 (config model), NFR-4, NFR-5, NFR-7 |
+| M0 | Workspace, profiles and reclaim scripts (§10b), config, secrets, platform module (`s3ops-gui` and `events.rs` start in M1) | ACC-6, SET-1 (config model), NFR-4, NFR-5, NFR-7 |
 | M1 | Accounts UI, bucket tree, paged listing, fonts | ACC-1, ACC-2, ACC-3, ACC-4, ACC-5, BKT-1, BKT-3, FIL-1, FIL-7, NFR-1, NFR-2, NFR-6, NFR-8 |
 | M2 | Bucket properties, object Properties/Headers, web URLs, search | BKT-2, FIL-4, FIL-5, FIL-6 |
 | M3 | Transfer engine + uploads | FIL-2, TRF-1, TRF-2, TRF-3, TRF-7, TRF-8, TRF-10, NFR-3 |
