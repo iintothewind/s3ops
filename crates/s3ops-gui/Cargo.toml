@@ -20,7 +20,9 @@ identifier = "dev.s3ops.s3ops"
 icon = ["../../assets/bundle/32x32.png", "../../assets/bundle/128x128.png", "../../assets/bundle/128x128@2x.png", "../../assets/bundle/512x512.png"]
 category = "public.app-category.developer-tools"
 short_description = "Desktop client for Amazon S3 and S3-compatible storage"
-osx_minimum_system_version = "12.0"
+
+[package.metadata.bundle.osx]
+minimum_system_version = "12.0"
 
 [dependencies]
 s3ops-core.workspace = true
