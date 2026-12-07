@@ -20,6 +20,7 @@ use crate::dialogs::{
 };
 use crate::file_table::{FileTable, RowKind};
 use crate::listing::PagedListing;
+use crate::options::{ConflictDialog, OptionsAction, OptionsDialog};
 use crate::tasks::Tasks;
 
 const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
@@ -57,6 +58,8 @@ struct Dialogs {
     delete: Option<ConfirmDelete>,
     bucket_props: Option<BucketPropsDialog>,
     web_urls: Option<WebUrlsDialog>,
+    options: Option<OptionsDialog>,
+    conflict: Option<ConflictDialog>,
 }
 
 impl Dialogs {
@@ -67,6 +70,8 @@ impl Dialogs {
             || self.delete.is_some()
             || self.bucket_props.is_some()
             || self.web_urls.is_some()
+            || self.options.is_some()
+            || self.conflict.is_some()
     }
 }
 
@@ -679,6 +684,15 @@ impl App {
                     }
                 }
                 Event::TaskAdded(info) => self.tasks.added(info),
+                Event::TaskUpdated(info) => self.tasks.updated(info),
+                Event::ConflictPrompt { prompt_id, kind, path } => {
+                    self.dialogs.conflict = Some(ConflictDialog {
+                        prompt_id,
+                        kind,
+                        path,
+                        apply_all: false,
+                    });
+                }
                 Event::TaskProgress { id, bytes_done, speed } => self.tasks.progress(id, bytes_done, speed),
                 Event::TaskState { id, state, error } => {
                     let listed = self.listing.as_ref().map(|l| (l.bucket.clone(), l.prefix.clone()));
@@ -852,6 +866,11 @@ impl App {
                     .clicked()
                 {
                     self.search.focus = true;
+                }
+            });
+            ui.menu_button("Tools", |ui| {
+                if ui.button("Options…").clicked() {
+                    self.dialogs.options = Some(OptionsDialog::new(&self.config.settings));
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -1282,6 +1301,38 @@ impl App {
             let req_id = props.req_id;
             self.dialogs.bucket_props = None;
             self.core.send(Command::CancelRequest { req_id });
+        }
+        if let Some(options) = self.dialogs.options.as_mut() {
+            match options.ui(ctx) {
+                Some(OptionsAction::Save(settings)) => {
+                    let previous = std::mem::replace(&mut self.config.settings, settings.clone());
+                    match self.save_config() {
+                        Ok(()) => {
+                            self.dialogs.options = None;
+                            self.core.send(Command::UpdateSettings(settings));
+                        }
+                        Err(e) => {
+                            self.config.settings = previous;
+                            if let Some(options) = self.dialogs.options.as_mut() {
+                                options.save_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Some(OptionsAction::Cancel) => self.dialogs.options = None,
+                None => {}
+            }
+        }
+        if let Some(conflict) = self.dialogs.conflict.as_mut()
+            && let Some((choice, apply_all)) = conflict.ui(ctx)
+        {
+            let prompt_id = conflict.prompt_id;
+            self.dialogs.conflict = None;
+            self.core.send(Command::ResolveConflict {
+                prompt_id,
+                choice,
+                apply_all,
+            });
         }
         if let Some(urls) = self.dialogs.web_urls.as_mut() {
             match urls.ui(ctx) {

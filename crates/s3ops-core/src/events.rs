@@ -9,7 +9,7 @@ use crate::config::{Account, Settings};
 use crate::redact::SecretString;
 use crate::s3::{BucketInfo, ObjectHead, Page, PropValue, SearchChunk, UrlInfo};
 use crate::secrets::Credentials;
-use crate::transfer::{LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskState};
+use crate::transfer::{ConflictChoice, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
 
 /// Correlates a request with its response; the GUI drops responses whose id is stale.
 pub type ReqId = u64;
@@ -83,6 +83,14 @@ pub enum Command {
         prefixes: Vec<String>,
         target_dir: PathBuf,
     },
+    /// Answer to `Event::ConflictPrompt` (TRF-9); `apply_all` answers the rest of its batch.
+    ResolveConflict {
+        prompt_id: u64,
+        choice: ConflictChoice,
+        apply_all: bool,
+    },
+    /// Saved Options (SET-1): used by files started from now on.
+    UpdateSettings(Settings),
     TaskCtl {
         id: TaskId,
         action: TaskAction,
@@ -145,6 +153,16 @@ pub enum Event {
         result: Result<usize, String>,
     },
     TaskAdded(TaskInfo),
+    /// A task's key or local path changed (conflict Rename, TRF-9).
+    TaskUpdated(TaskInfo),
+    /// A transfer target exists; answer with `Command::ResolveConflict`. One prompt is
+    /// outstanding at a time.
+    ConflictPrompt {
+        prompt_id: u64,
+        kind: TaskKind,
+        /// Local path (download) or `bucket/key` (upload).
+        path: String,
+    },
     /// `speed` in bytes/s over the last 5 s.
     TaskProgress {
         id: TaskId,

@@ -18,7 +18,7 @@ use crate::secrets::{Credentials, load_credentials};
 use crate::transfer::{
     DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, download_target, upload_entries,
 };
-use crate::{CoreError, Result};
+use crate::{CoreError, Result, logging};
 
 /// Wakes the GUI after events were queued (wraps `egui::Context::request_repaint`).
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -118,11 +118,39 @@ struct Emitter {
 }
 
 impl Emitter {
+    /// Every Event log line also goes to the file log, and every failed request adds one
+    /// (LOG-1).
     fn emit(&self, event: Event) {
+        if let Some(message) = failure(&event) {
+            self.emit(Event::Log {
+                level: LogLevel::Error,
+                message,
+            });
+        }
+        if let Event::Log { level, message } = &event {
+            logging::write(*level, message);
+        }
         if self.tx.send(event).is_ok() {
             (self.repaint)();
         }
     }
+}
+
+/// Event log line for a failed request.
+fn failure(event: &Event) -> Option<String> {
+    let (what, error) = match event {
+        Event::AccountError { message, .. } => ("Opening the account", message),
+        Event::Buckets { result: Err(e), .. } => ("ListBuckets", e),
+        Event::Page { result: Err(e), .. } => ("Listing", e),
+        Event::Search { result: Err(e), .. } => ("Search", e),
+        Event::BucketProps { result: Err(e), .. } => ("Bucket properties", e),
+        Event::ObjectHead { result: Err(e), .. } => ("HeadObject", e),
+        Event::WebUrls { result: Err(e), .. } => ("Web URLs", e),
+        Event::Presigned { result: Err(e), .. } => ("Presign", e),
+        Event::ConnectionTested { result: Err(e), .. } => ("Test connection", e),
+        _ => return None,
+    };
+    Some(format!("{what} failed: {error}"))
 }
 
 struct Dispatcher {
@@ -359,6 +387,26 @@ impl Dispatcher {
                         }
                     }
                 });
+            }
+            Command::ResolveConflict {
+                prompt_id,
+                choice,
+                apply_all,
+            } => self.transfers.send(Msg::Resolve {
+                prompt_id,
+                choice,
+                apply_all,
+            }),
+            Command::UpdateSettings(settings) => {
+                if let Some((_, pending)) = &mut self.pending {
+                    *pending = settings.clone();
+                }
+                // Running transfers keep the session (and settings) they started with.
+                if let Some(session) = &self.session {
+                    let session = Arc::new(session.with_settings(settings));
+                    self.transfers.send(Msg::Session(Some(session.clone())));
+                    self.session = Some(session);
+                }
             }
             Command::TaskCtl { id, action } => self.transfers.send(Msg::Ctl(id, action)),
             Command::TaskCtlAll(action) => self.transfers.send(Msg::CtlAll(action)),

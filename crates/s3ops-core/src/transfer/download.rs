@@ -15,10 +15,11 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::body::RateLimiter;
+use super::conflict::Conflicts;
 use super::journal::{Journal, Progress};
 use super::plan::{chunk_size, parts};
 use super::retry::{backoff, is_retryable, with_retry};
-use super::{Failure, TaskId, TaskInfo};
+use super::{ConflictChoice, Failure, TaskId, TaskInfo};
 use crate::config::{NetworkSettings, Settings};
 use crate::s3::S3Session;
 
@@ -45,6 +46,7 @@ pub(super) struct Download {
     /// Shared with the manager; survives Pause/Resume within a session.
     pub state: Arc<Mutex<Progress>>,
     pub journal: Option<Journal>,
+    pub conflicts: Conflicts,
 }
 
 /// Why fetching the chunks stopped.
@@ -61,18 +63,42 @@ impl From<Failure> for Stop {
 }
 
 impl Download {
-    pub async fn run(self) -> Result<(), Failure> {
+    pub async fn run(mut self) -> Result<(), Failure> {
+        let cancel = self.cancel.clone();
         tokio::select! {
-            () = self.cancel.cancelled() => Err(Failure::Cancelled),
+            () = cancel.cancelled() => Err(Failure::Cancelled),
             r = self.transfer() => r,
         }
     }
 
-    async fn transfer(&self) -> Result<(), Failure> {
+    /// TRF-9: an existing target is overwritten, skipped or the download renamed, as answered.
+    /// Returns whether the target may be replaced.
+    async fn resolve_conflict(&mut self) -> Result<bool, Failure> {
         let target = self.task.local_path.clone();
-        if exists(&target).await? {
-            return Err(Failure::Skipped(format!("{} already exists", target.display())));
+        if !exists(&target).await? {
+            return Ok(false);
         }
+        match self.conflicts.ask(target.display().to_string()).await? {
+            ConflictChoice::Overwrite => Ok(true),
+            ConflictChoice::Skip => Err(Failure::Skipped(format!("{} already exists", target.display()))),
+            ConflictChoice::Rename => {
+                let renamed = self.conflicts.rename_path(&target).await?;
+                // Partial data of a resumed download moves along.
+                let (from, to) = (part_path(&target), part_path(&renamed));
+                blocking(move || match std::fs::rename(&from, &to) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                })
+                .await?;
+                self.task.local_path = renamed;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn transfer(&mut self) -> Result<(), Failure> {
+        let overwrite = self.resolve_conflict().await?;
+        let target = self.task.local_path.clone();
         let settings = self.session.settings().clone();
         let client = self
             .session
@@ -97,7 +123,7 @@ impl Download {
             let etag = head.e_tag().map(str::to_owned);
             let file = self.prepare(&part, size, etag, &settings).await?;
             match self.fetch_chunks(&client, file, &settings).await {
-                Ok(()) => return finish(part, target).await,
+                Ok(()) => return finish(part, target, overwrite).await,
                 Err(Stop::Changed) => {
                     (self.warn)(format!(
                         "{} changed on the server during the download; restarting from zero",
@@ -333,10 +359,11 @@ fn classify(err: SdkError<GetObjectError>) -> Attempt {
     }
 }
 
-/// Moves the finished part file into place, unless something appeared there meanwhile.
-async fn finish(part: PathBuf, target: PathBuf) -> Result<(), Failure> {
+/// Moves the finished part file into place (replacing the target when Overwrite was chosen),
+/// unless something appeared there meanwhile.
+async fn finish(part: PathBuf, target: PathBuf, overwrite: bool) -> Result<(), Failure> {
     blocking(move || {
-        if target.try_exists()? {
+        if !overwrite && target.try_exists()? {
             return Ok(Err(Failure::Skipped(format!("{} already exists", target.display()))));
         }
         std::fs::rename(&part, &target)?;

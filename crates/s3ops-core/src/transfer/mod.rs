@@ -1,6 +1,7 @@
 //! Transfer engine (TRF-1..TRF-10): task queue, uploads, downloads, journal, progress, retries.
 
 mod body;
+mod conflict;
 mod download;
 mod journal;
 mod manager;
@@ -17,7 +18,8 @@ pub use body::RateLimiter;
 pub(crate) use journal::Journal;
 pub(crate) use manager::{Manager, ManagerHandle, Msg, Restored};
 pub use plan::{
-    DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, download_target, part_size, parts, upload_entries,
+    DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, download_target, numbered_name, part_size, parts,
+    upload_entries,
 };
 pub use retry::{backoff_cap, retryable_response};
 
@@ -68,6 +70,15 @@ pub enum TaskAllAction {
     CancelAll,
     /// Forget Completed and Cancelled tasks.
     ClearCompleted,
+}
+
+/// What to do when a transfer target already exists (TRF-9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Overwrite,
+    Skip,
+    /// `name (1).ext`, the first free number.
+    Rename,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

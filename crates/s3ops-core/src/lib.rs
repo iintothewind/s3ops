@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod format;
+pub mod logging;
 pub mod platform;
 pub mod redact;
 pub mod s3;

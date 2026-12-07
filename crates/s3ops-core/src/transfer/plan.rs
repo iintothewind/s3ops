@@ -98,6 +98,20 @@ pub fn chunk_size(object_size: u64, threshold_mib: u32, chunk_mib: u32) -> u64 {
     }
 }
 
+/// TRF-9 Rename: ` (n)` before the extension of the last path segment, e.g. `a/clip.mp4` →
+/// `a/clip (1).mp4`; names without an extension (or dot files) get it at the end. Works for
+/// keys (`/`) and file names alike.
+pub fn numbered_name(name: &str, n: u32) -> String {
+    let start = name.rfind('/').map_or(0, |i| i + 1);
+    match name[start..].rfind('.').filter(|&dot| dot > 0) {
+        Some(dot) => {
+            let dot = start + dot;
+            format!("{} ({n}){}", &name[..dot], &name[dot..])
+        }
+        None => format!("{name} ({n})"),
+    }
+}
+
 /// An object and the local file it is downloaded to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadEntry {
@@ -174,6 +188,15 @@ mod tests {
         assert_eq!(p, [(0, 8 * MIB), (8 * MIB, 8 * MIB), (16 * MIB, 4 * MIB + 1)]);
         assert_eq!(parts(16 * MIB, 8 * MIB).len(), 2);
         assert_eq!(parts(0, 8 * MIB), [(0, 0)]);
+    }
+
+    #[test]
+    fn renamed_names_number_before_the_extension() {
+        assert_eq!(numbered_name("clip.mp4", 1), "clip (1).mp4");
+        assert_eq!(numbered_name("p/v.1/clip.tar.gz", 2), "p/v.1/clip.tar (2).gz");
+        assert_eq!(numbered_name("p/v.1/README", 3), "p/v.1/README (3)");
+        assert_eq!(numbered_name(".bashrc", 1), ".bashrc (1)");
+        assert_eq!(numbered_name("视频 01.mov", 1), "视频 01 (1).mov");
     }
 
     #[test]

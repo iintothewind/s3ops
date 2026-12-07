@@ -47,11 +47,24 @@ pub(super) fn backoff(attempt: u32, net: &NetworkSettings) -> Duration {
 /// used. `on_retry` runs before each retry (e.g. to roll back progress of the failed attempt).
 pub(crate) async fn with_retry<T, E, Fut>(
     net: &NetworkSettings,
-    mut op: impl FnMut() -> Fut,
-    mut on_retry: impl FnMut(),
+    op: impl FnMut() -> Fut,
+    on_retry: impl FnMut(),
 ) -> Result<T, Failure>
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
+    Fut: Future<Output = Result<T, SdkError<E>>>,
+{
+    retry_sdk(net, op, on_retry).await.map_err(|e| Failure::sdk(*e))
+}
+
+/// `with_retry` that hands back the final SDK error, for callers that inspect it.
+pub(crate) async fn retry_sdk<T, E, Fut>(
+    net: &NetworkSettings,
+    mut op: impl FnMut() -> Fut,
+    mut on_retry: impl FnMut(),
+) -> Result<T, Box<SdkError<E>>>
+where
+    E: ProvideErrorMetadata,
     Fut: Future<Output = Result<T, SdkError<E>>>,
 {
     let mut attempt = 0;
@@ -63,9 +76,14 @@ where
                 tokio::time::sleep(backoff(attempt, net)).await;
                 attempt += 1;
             }
-            Err(e) => return Err(Failure::sdk(e)),
+            Err(e) => return Err(Box::new(e)),
         }
     }
+}
+
+/// HTTP status of a failed request, when a response arrived.
+pub(crate) fn status<E>(err: &SdkError<E>) -> Option<u16> {
+    err.raw_response().map(|r| r.status().as_u16())
 }
 
 #[cfg(test)]

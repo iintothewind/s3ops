@@ -1,0 +1,101 @@
+# Release packages per OS (NFR-4). A pushed `v*` tag builds every package and creates a draft
+# GitHub Release; a manual run only builds the packages as workflow artifacts.
+#
+#   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
+#   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
+#   macOS    s3ops-<ver>-macos-<arch>.zip     s3ops.app (macOS 12+), aarch64 and x86_64
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PACKAGE: s3ops-${{ github.ref_name }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p s3ops-gui --target ${{ matrix.target }}
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/${{ matrix.target }}/release/s3ops.exe -DestinationPath "dist/$env:PACKAGE.zip"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p s3ops-gui --target ${{ matrix.target }}
+          mkdir -p "stage/$PACKAGE" dist
+          cp target/${{ matrix.target }}/release/s3ops packaging/linux/s3ops.desktop packaging/linux/install.sh "stage/$PACKAGE/"
+          cp assets/icon.png "stage/$PACKAGE/s3ops.png"
+          tar -C stage -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo install cargo-bundle --locked
+          (cd crates/s3ops-gui && cargo bundle --release --bin s3ops --target ${{ matrix.target }})
+          app="$(find target/${{ matrix.target }}/release/bundle/osx -maxdepth 1 -name '*.app' | head -1)"
+          test -n "$app"
+          mkdir -p dist
+          ditto -c -k --keepParent "$app" "dist/$PACKAGE.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --draft --generate-notes --title "s3ops ${{ github.ref_name }}"

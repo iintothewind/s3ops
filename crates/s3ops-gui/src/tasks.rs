@@ -110,6 +110,13 @@ impl Tasks {
         );
     }
 
+    /// Key or local path changed (conflict Rename).
+    pub fn updated(&mut self, info: TaskInfo) {
+        if let Some(row) = self.rows.get_mut(&info.id) {
+            row.info = info;
+        }
+    }
+
     pub fn progress(&mut self, id: TaskId, done: u64, speed: f64) {
         if let Some(row) = self.rows.get_mut(&id) {
             row.done = done;

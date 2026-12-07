@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=s3ops
+GenericName=S3 Browser
+Comment=Desktop client for Amazon S3 and S3-compatible storage
+Exec=s3ops
+Icon=s3ops
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupWMClass=s3ops

@@ -16,10 +16,11 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::body::{ProgressBody, RateLimiter};
+use super::conflict::Conflicts;
 use super::plan::{MIB, part_size, parts};
-use super::retry::with_retry;
-use super::{Failure, TaskInfo};
-use crate::config::Settings;
+use super::retry::{retry_sdk, status, with_retry};
+use super::{ConflictChoice, Failure, TaskInfo};
+use crate::config::{NetworkSettings, Settings};
 use crate::s3::S3Session;
 
 /// Shared per-task state handed to the worker.
@@ -30,10 +31,11 @@ pub(super) struct Upload {
     pub limiter: Option<Arc<RateLimiter>>,
     pub cancel: CancellationToken,
     pub warn: Box<dyn Fn(String) + Send + Sync>,
+    pub conflicts: Conflicts,
 }
 
 impl Upload {
-    pub async fn run(self) -> Result<(), Failure> {
+    pub async fn run(mut self) -> Result<(), Failure> {
         let (client, warning) = self
             .session
             .upload_client(&self.task.bucket)
@@ -43,6 +45,7 @@ impl Upload {
             (self.warn)(w);
         }
         let settings = self.session.settings().clone();
+        self.resolve_conflict(&client, &settings.network).await?;
         let content_type = mime_guess::from_path(&self.task.local_path)
             .first_or_octet_stream()
             .to_string();
@@ -74,6 +77,31 @@ impl Upload {
             }
         } else {
             self.multipart(&client, &settings, &content_type).await
+        }
+    }
+
+    /// TRF-9: an existing key is overwritten, skipped or the upload renamed, as answered. When
+    /// the key cannot be checked (e.g. no s3:GetObject permission) the upload goes ahead.
+    async fn resolve_conflict(&mut self, client: &Client, net: &NetworkSettings) -> Result<(), Failure> {
+        let bucket = self.task.bucket.clone();
+        let exists = |key: String| key_exists(client.clone(), net.clone(), bucket.clone(), key);
+        match exists(self.task.key.clone()).await {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                let name = format!("{bucket}/{}", self.task.key);
+                match self.conflicts.ask(name.clone()).await? {
+                    ConflictChoice::Overwrite => Ok(()),
+                    ConflictChoice::Skip => Err(Failure::Skipped(format!("{name} already exists"))),
+                    ConflictChoice::Rename => {
+                        self.task.key = self.conflicts.rename_key(&bucket, &self.task.key, exists).await?;
+                        Ok(())
+                    }
+                }
+            }
+            Err(e) => {
+                (self.warn)(format!("cannot check for an existing object ({e}); uploading anyway"));
+                Ok(())
+            }
         }
     }
 
@@ -273,6 +301,15 @@ impl Part {
             .set_e_tag(out.e_tag().map(str::to_owned))
             .checksum_crc32(crc)
             .build())
+    }
+}
+
+/// HeadObject: 404 = free.
+async fn key_exists(client: Client, net: NetworkSettings, bucket: String, key: String) -> Result<bool, Failure> {
+    match retry_sdk(&net, || client.head_object().bucket(&bucket).key(&key).send(), || {}).await {
+        Ok(_) => Ok(true),
+        Err(e) if status(e.as_ref()) == Some(404) => Ok(false),
+        Err(e) => Err(Failure::sdk(*e)),
     }
 }
 

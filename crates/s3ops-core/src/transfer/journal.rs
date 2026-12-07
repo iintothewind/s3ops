@@ -99,6 +99,11 @@ enum Op {
         id: TaskId,
         idx: u64,
     },
+    /// Renamed target (TRF-9).
+    Path {
+        id: TaskId,
+        local_path: String,
+    },
     Delete(Vec<TaskId>),
 }
 
@@ -164,6 +169,13 @@ impl Journal {
             etag: progress.etag.clone(),
             size: progress.size,
             chunk_size: progress.chunk_size,
+        });
+    }
+
+    pub fn path(&self, id: TaskId, local_path: &str) {
+        self.send(Op::Path {
+            id,
+            local_path: local_path.to_owned(),
         });
     }
 
@@ -353,6 +365,12 @@ fn apply(conn: &mut Connection, op: Op) -> rusqlite::Result<()> {
             )?;
             tx.commit()
         }
+        Op::Path { id, local_path } => conn
+            .execute(
+                "UPDATE tasks SET local_path = ?2 WHERE id = ?1",
+                params![id as i64, local_path],
+            )
+            .map(drop),
         Op::Chunk { .. } => unreachable!("chunks are batched"),
         Op::Delete(ids) => {
             let tx = conn.transaction()?;
@@ -455,6 +473,7 @@ mod tests {
         p.etag = Some("new".into());
         j.begin(7, &p);
         j.chunk(7, 0);
+        j.path(7, "p (1)");
         j.insert(NewTask {
             id: 8,
             account_id: Uuid::nil(),
@@ -473,6 +492,7 @@ mod tests {
         assert_eq!(o.tasks.len(), 1);
         assert_eq!(o.tasks[0].progress.etag.as_deref(), Some("new"));
         assert_eq!(o.tasks[0].progress.done, BTreeSet::from([0]));
+        assert_eq!(o.tasks[0].local_path, PathBuf::from("p (1)"));
         close(o);
     }
 }

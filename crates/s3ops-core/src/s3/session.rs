@@ -50,6 +50,17 @@ impl S3Session {
         }
     }
 
+    /// Same account and keys with new settings (SET-1); known bucket regions are kept.
+    pub fn with_settings(&self, settings: Settings) -> Self {
+        let session = Self::new(self.account.clone(), settings, self.creds.clone());
+        session
+            .regions
+            .lock()
+            .expect("region cache poisoned")
+            .clone_from(&self.regions.lock().expect("region cache poisoned"));
+        session
+    }
+
     pub fn account(&self) -> &Account {
         &self.account
     }

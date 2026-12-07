@@ -18,7 +18,8 @@ Crate versions are pinned to the latest stable at implementation time and record
 | Upload bodies | `bytes`, `http-body`, `crc32fast`, `mime_guess` | Progress-reporting body, per-request CRC32, Content-Type |
 | Journal | `rusqlite` (`bundled`) | Transfer journal (TRF-6) |
 | Config | `serde`, `toml`, `directories` | |
-| Logging | `tracing`, `tracing-appender` | LOG-1 |
+| Logging | `tracing`, `tracing-appender`, `tracing-subscriber` (`fmt`) | LOG-1 |
+| Packaging | `winresource` (build dependency), `cargo-bundle` (CI tool) | NFR-4 |
 | Misc | `thiserror`, `anyhow`, `uuid`, `humansize`, `globset`, `percent-encoding`, `mime_guess`, `futures`, `crossbeam-channel` | |
 
 If the Linux Secret Service is unavailable at runtime, the Edit Account dialog disables "OS credential store" and forces master-password mode with an explanatory note (ACC-6).
@@ -91,7 +92,7 @@ enum Command {
     EnqueueDownloads { bucket: String, root: String, files: Vec<(String, u64)>, prefixes: Vec<String>, target_dir: PathBuf },
     TaskCtl { task_id: TaskId, action: TaskAction },      // Pause | Resume | Cancel | Retry
     TaskCtlAll { action: TaskAllAction },                 // StartAll | StopAll | CancelAll | ClearCompleted
-    ResolveConflict { batch_id: u64, choice: ConflictChoice, apply_all: bool },
+    ResolveConflict { prompt_id: u64, choice: ConflictChoice, apply_all: bool },
     SwitchAccount { account_id: AccountId },
     UpdateSettings(Settings),
 }
@@ -106,7 +107,8 @@ enum Event {
     TaskAdded(TaskInfo),
     TaskProgress { task_id: TaskId, bytes_done: u64, speed: f64 },
     TaskState { task_id: TaskId, state: TaskState, error: Option<String> },
-    ConflictPrompt { batch_id: u64, path: String },
+    ConflictPrompt { prompt_id: u64, kind: TaskKind, path: String },
+    TaskUpdated(TaskInfo),                                // key / local path changed by Rename
     Log(LogLine),
     NeedMasterPassword { account_id: AccountId },
 }
@@ -204,7 +206,15 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 
 - A `TransferManager` tokio task owns all task state. Two lanes (upload, download), each a FIFO queue with its own running count capped at `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4) and its own bandwidth limiter.
 - Per-file inner `Semaphore` sized `upload.parts_per_file` / `download.ranges_per_file`.
-- Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1).
+- Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1). Core rebuilds the active `S3Session` with the new settings (same keys, region cache kept) and hands it to the manager; a running file keeps the session it started with.
+
+### Conflicts (TRF-9)
+
+- One Enqueue command = one batch. Before transferring, a worker checks its target: downloads whether the local file exists, uploads `HeadObject` on the key (404 = free; any other error → upload anyway with a warning, e.g. write-only credentials).
+- On a conflict the worker asks the manager and waits (task stays Running). The manager shows one `ConflictPrompt` at a time; prompts of a batch answered with "Apply to all" are answered without asking, now and later. A prompt whose task was paused or cancelled meanwhile is dropped.
+- Overwrite: uploads PUT as usual; downloads replace the target when the part file is renamed into place. Skip: the task ends Cancelled with "Skipped: … already exists". Rename: the first free `name (n).ext` (` (n)` before the last extension; dot files and names without one get it at the end). Locally a name is free when neither it nor its `.s3ops-part` exists; for uploads when `HeadObject` returns 404.
+- Targets of unfinished tasks are claimed (`transfer::Claims`: local paths, `(bucket, key)` pairs), so a rename never picks a name another queued task will write; a second download into a claimed path is skipped at enqueue. Claims are released when a task completes, is cleared, or is renamed.
+- A rename is reported to the manager, which updates the task, the journal row (`local_path`) and the GUI (`TaskUpdated`); a resumed download's partial file moves to the new name.
 - Bandwidth: one token-bucket limiter per direction (`transfer::RateLimiter`, no burst) when `network.*_limit_kibps > 0`, shared by all transfers; request bodies wait on it per 64 KiB frame.
 
 ```mermaid
@@ -233,19 +243,19 @@ stateDiagram-v2
 - Content-Type from `mime_guess`.
 - Acceleration: effective flag = account `accelerate` if set, else `upload.use_acceleration`. When on, the bucket's `GetBucketAccelerateConfiguration` status (cached) must be `Enabled` to use an `accelerate(true)` client; otherwise warn in Event log and use the normal client.
 - Pause / Cancel → cancel in-flight parts and `AbortMultipartUpload`; Resume restarts from zero.
-- Existing key detected with `HeadObject` before start → TRF-9 conflict prompt (M5; until then an existing key is overwritten, as S3 does).
+- Existing key detected with `HeadObject` before start → conflict prompt (see Conflicts).
 - Known server bug: `rclone serve s3` answers CreateMultipartUpload with the root element `InitiateMultipartUpload` instead of `InitiateMultipartUploadResult` (rclone/rclone#10474), which aws-sdk-rust rejects; multipart uploads to such servers fail until rclone is fixed.
 
 ### Download (FIL-3, TRF-4, TRF-5, TRF-6, TRF-9)
 
 0. Local path = `target_dir` + the key relative to the listed folder (`root`). Every key segment is made safe identically on all OSes (NFR-7): `<>:"\|?*` and control characters → `_`, trailing dots/spaces → `_` (so `.`/`..` can never escape `target_dir`), empty segments → `_`, Windows device names (`CON`, `COM1`, …) get a `_` prefix. Folder markers (keys ending in `/`) are skipped. A second task for a local path that an unfinished task already targets is skipped with a warning.
-1. Target already exists → the task ends Cancelled with "Skipped: … already exists" and a warning (TRF-9 interim until the M5 conflict prompt; the local file is never touched).
+1. Target already exists → conflict prompt (see Conflicts).
 2. `HeadObject` → size + ETag.
 3. Temp file `<target>.s3ops-part`, pre-allocated with `File::set_len(size)`. It is kept only when the journaled ETag, size and the part file length all still match; otherwise the download starts from zero with a warning.
 4. size ≥ `download.multithread_threshold_mib` → chunks of `download.chunk_size_mib`; otherwise a single chunk. The chunk size is journaled, so a resumed download keeps its chunk layout after a settings change.
 5. Each missing chunk (≤ `download.ranges_per_file` at once): `GetObject` with `range = bytes=a-b` and `if_match = etag`; the body is streamed, throttled per frame by the download limiter and written with `platform::write_at` (§10a) inside `spawn_blocking` in pieces of ≤ 1 MiB, so buffered data stays ≤ concurrent files × ranges × 1 MiB (NFR-3). A failed attempt's bytes are subtracted from progress and the whole chunk is retried (TRF-7).
 6. Chunk written → `sync_data`, then recorded as done in the journal, so a journaled chunk is always on disk.
-7. All chunks done → rename temp → target (skipped as in step 1 if the target appeared meanwhile).
+7. All chunks done → rename temp → target, replacing it only when Overwrite was chosen; a target that appeared meanwhile otherwise ends the task as Skipped.
 8. `412 PreconditionFailed` / `416` during a run → ETag/size changed → discard chunk rows, restart from zero (at most 3 times per run), log a warning.
 - Pause keeps the part file and finished chunks. Cancel discards both (part file deleted, chunk rows cleared), so Retry starts from zero.
 - Folder downloads list `ListObjectsV2` without delimiter one page at a time and enqueue each page's objects as it arrives.
@@ -307,9 +317,17 @@ Paths (`platform::AppPaths::resolve`): if the environment variable `S3OPS_HOME` 
 | Linux | `~/.config/s3ops` |
 | macOS | `~/Library/Application Support/dev.s3ops.s3ops` |
 
-Packaging: Windows `s3ops.exe` (+ `winres` icon); Linux plain binary (+ `.desktop` file); macOS `s3ops.app` via `cargo-bundle`.
+Packaging (`.github/workflows/release.yml`; a pushed `v*` tag builds every package and creates a draft GitHub Release, a manual run only uploads the packages as workflow artifacts):
 
-CI: GitHub Actions matrix `windows-latest`, `ubuntu-latest`, `macos-latest` running `cargo build --locked` and `cargo test --locked`; the job installs rclone for the integration tests. Only Windows is available locally, so Linux/macOS correctness is established by this matrix.
+| OS | Package | Notes |
+|---|---|---|
+| Windows | `s3ops-<ver>-windows-x86_64.zip` → `s3ops.exe` | `winresource` embeds `assets/icon.ico` (`crates/s3ops-gui/build.rs`); MSVC CRT linked statically (`.cargo/config.toml`, `+crt-static`) |
+| Linux | `s3ops-<ver>-linux-x86_64.tar.gz` | binary + `packaging/linux/s3ops.desktop` + 512 px icon + `install.sh` (per-user install to `~/.local`) |
+| macOS | `s3ops-<ver>-macos-{aarch64,x86_64}.zip` → `s3ops.app` | `cargo bundle --release --bin s3ops` with `[package.metadata.bundle]` in `crates/s3ops-gui/Cargo.toml`; `MACOSX_DEPLOYMENT_TARGET=12.0` |
+
+Icons are generated by `scripts/make_icons.py` (Pillow) into `assets/`; the window icon is `assets/icon.png`, compiled into the binary.
+
+CI (`.github/workflows/ci.yml`): on every push to `main` and every PR, matrix `windows-latest`, `ubuntu-latest`, `macos-latest` running `cargo clippy -D warnings`, `cargo build --locked` and `cargo test --locked` (plus `cargo fmt --check` on Linux); each job installs rclone for the integration tests. Cross-platform parity (NFR-7) is established by this matrix.
 
 ## 10b. Development environment & disk hygiene
 
@@ -352,13 +370,14 @@ Workflow:
 
 - Core errors: `thiserror` enum `CoreError { Auth, NotFound, Denied, Network, Conflict, Io, Other }`, mapped from SDK errors. User-facing text = short message + S3 error code.
 - Event log tab receives `Event::Log` for every failed S3 call and every task state change.
-- `tracing` file log, daily rolling, in `data_dir/logs`. A redaction helper renders access keys as first 4 chars + `****`; secret keys and master passwords are never formatted (wrapped in types without `Debug`/`Display`).
+- Every Event log line passes through core's single emitter, which also writes it to the file log; every event carrying a failed request result (listing, search, properties, HeadObject, web URLs, presign, ListBuckets, test connection, opening an account) adds an error line "<what> failed: <error>"; the transfer manager logs every task state change ("Download <key>: Running") and every rename.
+- `tracing` file log (`s3ops_core::logging::init`, installed by the GUI at startup), daily rolling `data_dir/logs/s3ops.YYYY-MM-DD.log`, the last 14 files kept. A redaction helper renders access keys as first 4 chars + `****`; secret keys and master passwords are never formatted (wrapped in types without `Debug`/`Display`).
 
 ## 12. Testing strategy
 
 - **Unit**: URL builder/encoding; part-size calculation (incl. 5 TiB object → ≤ 10000 parts); chunk planning; glob matcher; journal resume logic; config round-trip; master-password encrypt/decrypt + wrong password.
 - **Settings**: validation rejects out-of-range values per the SET-1 table; config round-trip keeps every key.
-- **Local integration** (default `cargo test`): spawn `rclone serve s3 --auth-key s3ops,s3opssecret --addr 127.0.0.1:<free port> <tempdir>` with an `S3 Compatible` + path-style account. Cover list, search, upload (small + multipart), download (multi-range), resume after a simulated kill mid-download (cancel token, then resume → identical SHA-256), ETag-change restart. Skip with a message if `rclone` is not on PATH.
+- **Local integration** (default `cargo test`): spawn `rclone serve s3 --auth-key s3ops,s3opssecret --addr 127.0.0.1:<free port> <tempdir>` with an `S3 Compatible` + path-style account. Cover list, search, upload (small), download (multi-range, folders), resume after a simulated kill mid-download (drop the core, restart on the same journal → identical bytes), ETag-change restart, cancel discarding data, conflicts (Overwrite / Skip / Rename / Apply to all, uploads and downloads), settings applied to later files. The file log has its own test binary (`tests/logging.rs`, the logger is process-global). Skip with a message if `rclone` is not on PATH.
 - **Pagination**: seed 2,500 keys under one prefix on the rclone server with `list_page_size = 1000` → pages of 1000 / 1000 / 500; Next/Prev return identical page contents; `has_more = false` on page 3.
 - **Live AWS** (ignored by default; `cargo test -- --ignored live_`): reads `S3OPS_TEST_ACCESS_KEY`, `S3OPS_TEST_SECRET_KEY`, `S3OPS_TEST_BUCKET` (= `acrotech-images`), `S3OPS_TEST_REGION` (= `us-west-1`) from the environment. Covers list buckets, list prefix, bucket props, web-URL public check. Writes only under `s3ops-test/<uuid>/` and deletes it at the end.
 - Credentials never appear in docs, tests or repo files; only the env var names above.

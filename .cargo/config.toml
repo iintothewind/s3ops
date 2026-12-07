@@ -2,3 +2,8 @@
 # unpacked; Windows MSVC always writes separate .pdb files).
 [target.'cfg(target_os = "linux")']
 rustflags = ["-Csplit-debuginfo=unpacked"]
+
+# Single self-contained s3ops.exe (NFR-4): link the MSVC C runtime statically, so no
+# vcruntime140.dll is needed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]

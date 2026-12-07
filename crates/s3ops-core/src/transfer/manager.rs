@@ -2,22 +2,24 @@
 //! lanes with their own `concurrent_files` and bandwidth limit, applies Pause/Resume/Cancel/Retry,
 //! journals downloads (TRF-6) and reports progress at ≤ 10 Hz.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::body::RateLimiter;
+use super::conflict::{Claims, Conflicts};
 use super::download::{Download, part_path};
 use super::journal::{Journal, NewTask, Progress, Stored};
 use super::plan::{DownloadEntry, UploadEntry};
 use super::upload::Upload;
-use super::{Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
+use super::{ConflictChoice, Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
 use crate::events::Event;
 use crate::s3::S3Session;
 
@@ -45,6 +47,32 @@ pub(crate) enum Msg {
         id: TaskId,
         result: Result<(), Failure>,
     },
+    /// A worker found its target taken and waits for a decision (TRF-9).
+    Conflict {
+        id: TaskId,
+        path: String,
+        reply: oneshot::Sender<ConflictChoice>,
+    },
+    Resolve {
+        prompt_id: u64,
+        choice: ConflictChoice,
+        apply_all: bool,
+    },
+    /// A worker renamed its target (already claimed by the worker).
+    Renamed {
+        id: TaskId,
+        key: Option<String>,
+        path: Option<PathBuf>,
+    },
+}
+
+/// A conflict waiting for the user.
+struct Prompt {
+    id: u64,
+    batch: u64,
+    kind: TaskKind,
+    path: String,
+    reply: oneshot::Sender<ConflictChoice>,
 }
 
 #[derive(Clone)]
@@ -77,6 +105,8 @@ struct Entry {
     samples: VecDeque<(Instant, u64)>,
     /// Downloads only: object version and finished chunks.
     download: Option<Arc<Mutex<Progress>>>,
+    /// Enqueue command the task came from; "Apply to all" answers a whole batch.
+    batch: u64,
 }
 
 /// One FIFO queue with its own concurrency and bandwidth limit.
@@ -122,6 +152,14 @@ pub(crate) struct Manager {
     active: Option<Arc<S3Session>>,
     next_id: TaskId,
     journal: Option<Journal>,
+    claims: Arc<Claims>,
+    next_batch: u64,
+    /// Batches answered with "Apply to all".
+    batch_choice: HashMap<u64, ConflictChoice>,
+    /// Front prompt is the one shown while `showing` is set.
+    prompts: VecDeque<Prompt>,
+    showing: Option<u64>,
+    next_prompt: u64,
     sink: Sink,
     tx: mpsc::UnboundedSender<Msg>,
 }
@@ -141,6 +179,12 @@ impl Manager {
             active: None,
             next_id,
             journal,
+            claims: Arc::default(),
+            next_batch: 1,
+            batch_choice: HashMap::new(),
+            prompts: VecDeque::new(),
+            showing: None,
+            next_prompt: 1,
             sink,
             tx: tx.clone(),
         };
@@ -161,6 +205,8 @@ impl Manager {
             size: s.size,
         };
         let done = s.progress.done_bytes();
+        self.claims.claim_path(&info.local_path);
+        let batch = self.take_batch();
         self.emit(Event::TaskAdded(info.clone()));
         self.emit(Event::TaskState {
             id: s.id,
@@ -183,6 +229,7 @@ impl Manager {
                 worker: None,
                 samples: VecDeque::new(),
                 download: Some(Arc::new(Mutex::new(s.progress))),
+                batch,
             },
         );
     }
@@ -209,16 +256,19 @@ impl Manager {
         self.emit(Event::Log { level, message });
     }
 
+    /// Every state change is logged (LOG-1).
     fn set_state(&mut self, id: TaskId, state: TaskState, error: Option<String>) {
-        if let Some(entry) = self.tasks.get_mut(&id) {
-            entry.state = state;
-            if entry.info.kind == TaskKind::Download
-                && let Some(j) = &self.journal
-            {
-                j.state(id, state, error.clone());
-            }
-            self.emit(Event::TaskState { id, state, error });
+        let Some(entry) = self.tasks.get_mut(&id) else { return };
+        entry.state = state;
+        let kind = entry.info.kind;
+        let message = format!("{kind:?} {}: {state:?}", entry.info.key);
+        if kind == TaskKind::Download
+            && let Some(j) = &self.journal
+        {
+            j.state(id, state, error.clone());
         }
+        self.log(LogLevel::Info, message);
+        self.emit(Event::TaskState { id, state, error });
     }
 
     fn configure(&mut self, session: &S3Session) {
@@ -227,8 +277,9 @@ impl Manager {
         self.lanes[1].configure(s.download.concurrent_files, s.network.download_limit_kibps);
     }
 
-    fn add(&mut self, info: TaskInfo, session: &Arc<S3Session>, download: Option<Progress>) {
+    fn add(&mut self, info: TaskInfo, session: &Arc<S3Session>, download: Option<Progress>, batch: u64) {
         let id = info.id;
+        self.log(LogLevel::Info, format!("{:?} {}: Queued", info.kind, info.key));
         self.emit(Event::TaskAdded(info.clone()));
         self.lanes[lane(info.kind)].queue.push_back(id);
         self.tasks.insert(
@@ -242,6 +293,7 @@ impl Manager {
                 worker: None,
                 samples: VecDeque::new(),
                 download: download.map(|p| Arc::new(Mutex::new(p))),
+                batch,
             },
         );
     }
@@ -260,7 +312,9 @@ impl Manager {
                 entries,
             } => {
                 self.configure(&session);
+                let batch = self.take_batch();
                 for e in entries {
+                    self.claims.claim_key(&bucket, &e.key);
                     let info = TaskInfo {
                         id: self.take_id(),
                         kind: TaskKind::Upload,
@@ -269,7 +323,7 @@ impl Manager {
                         local_path: e.path,
                         size: e.size,
                     };
-                    self.add(info, &session, None);
+                    self.add(info, &session, None, batch);
                 }
             }
             Msg::EnqueueDownloads {
@@ -278,8 +332,9 @@ impl Manager {
                 entries,
             } => {
                 self.configure(&session);
+                let batch = self.take_batch();
                 for e in entries {
-                    self.enqueue_download(&session, &bucket, e);
+                    self.enqueue_download(&session, &bucket, e, batch);
                 }
             }
             Msg::Ctl(id, action) => self.control(id, action),
@@ -293,10 +348,11 @@ impl Manager {
                         .collect();
                     let mut journaled = Vec::new();
                     for id in &done {
-                        if let Some(e) = self.tasks.remove(id)
-                            && e.info.kind == TaskKind::Download
-                        {
-                            journaled.push(*id);
+                        if let Some(e) = self.tasks.remove(id) {
+                            self.release(&e.info);
+                            if e.info.kind == TaskKind::Download {
+                                journaled.push(*id);
+                            }
                         }
                     }
                     if let Some(j) = &self.journal {
@@ -325,8 +381,110 @@ impl Manager {
                 }
             }
             Msg::Finished { id, result } => self.finished(id, result),
+            Msg::Conflict { id, path, reply } => {
+                let Some(entry) = self.tasks.get(&id) else { return };
+                match self.batch_choice.get(&entry.batch) {
+                    Some(&choice) => {
+                        let _ = reply.send(choice);
+                    }
+                    None => {
+                        let prompt = Prompt {
+                            id: self.next_prompt,
+                            batch: entry.batch,
+                            kind: entry.info.kind,
+                            path,
+                            reply,
+                        };
+                        self.next_prompt += 1;
+                        self.prompts.push_back(prompt);
+                        self.show_prompt();
+                    }
+                }
+            }
+            Msg::Resolve {
+                prompt_id,
+                choice,
+                apply_all,
+            } => {
+                if self.showing == Some(prompt_id)
+                    && let Some(prompt) = self.prompts.pop_front()
+                {
+                    self.showing = None;
+                    let _ = prompt.reply.send(choice);
+                    if apply_all {
+                        self.batch_choice.insert(prompt.batch, choice);
+                        let (same, rest) = std::mem::take(&mut self.prompts)
+                            .into_iter()
+                            .partition(|p| p.batch == prompt.batch);
+                        self.prompts = rest;
+                        for p in same {
+                            let _ = p.reply.send(choice);
+                        }
+                    }
+                    self.show_prompt();
+                }
+            }
+            Msg::Renamed { id, key, path } => {
+                let Some(entry) = self.tasks.get_mut(&id) else { return };
+                let old = entry.info.clone();
+                if let Some(key) = key {
+                    entry.info.key = key;
+                }
+                if let Some(path) = path {
+                    entry.info.local_path = path;
+                }
+                let info = entry.info.clone();
+                self.release(&old);
+                if info.kind == TaskKind::Download
+                    && let Some(j) = &self.journal
+                    && let Some(text) = info.local_path.to_str()
+                {
+                    j.path(id, text);
+                }
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "{:?} {} renamed to avoid a conflict: {}",
+                        info.kind,
+                        old.key,
+                        describe(&info)
+                    ),
+                );
+                self.emit(Event::TaskUpdated(info));
+            }
         }
         self.schedule();
+    }
+
+    fn take_batch(&mut self) -> u64 {
+        self.next_batch += 1;
+        self.next_batch
+    }
+
+    /// Frees the target of a task that no longer needs it.
+    fn release(&self, info: &TaskInfo) {
+        match info.kind {
+            TaskKind::Upload => self.claims.release_key(&info.bucket, &info.key),
+            TaskKind::Download => self.claims.release_path(&info.local_path),
+        }
+    }
+
+    /// Shows the next prompt whose worker is still waiting, if none is shown.
+    fn show_prompt(&mut self) {
+        if self.showing.is_some() {
+            return;
+        }
+        while self.prompts.front().is_some_and(|p| p.reply.is_closed()) {
+            self.prompts.pop_front();
+        }
+        if let Some(p) = self.prompts.front() {
+            self.showing = Some(p.id);
+            self.emit(Event::ConflictPrompt {
+                prompt_id: p.id,
+                kind: p.kind,
+                path: p.path.clone(),
+            });
+        }
     }
 
     fn take_id(&mut self) -> TaskId {
@@ -335,14 +493,9 @@ impl Manager {
         id
     }
 
-    fn enqueue_download(&mut self, session: &Arc<S3Session>, bucket: &str, e: DownloadEntry) {
+    fn enqueue_download(&mut self, session: &Arc<S3Session>, bucket: &str, e: DownloadEntry, batch: u64) {
         // Two tasks writing one file would corrupt it.
-        let busy = self.tasks.values().any(|t| {
-            t.info.kind == TaskKind::Download
-                && t.info.local_path == e.path
-                && !matches!(t.state, TaskState::Completed | TaskState::Cancelled)
-        });
-        if busy {
+        if !self.claims.claim_path(&e.path) {
             self.log(
                 LogLevel::Warn,
                 format!("Skipped {}: {} is already being downloaded", e.key, e.path.display()),
@@ -351,6 +504,7 @@ impl Manager {
         }
         // The journal stores paths as text.
         let Some(path_text) = e.path.to_str() else {
+            self.claims.release_path(&e.path);
             self.log(
                 LogLevel::Error,
                 format!("Skipped {}: {} is not valid UTF-8", e.key, e.path.display()),
@@ -376,7 +530,7 @@ impl Manager {
             local_path: e.path,
             size: e.size,
         };
-        self.add(info, session, Some(Progress::default()));
+        self.add(info, session, Some(Progress::default()), batch);
     }
 
     fn control(&mut self, id: TaskId, action: TaskAction) {
@@ -469,12 +623,19 @@ impl Manager {
         let sink = self.sink.clone();
         let tx = self.tx.clone();
         let journal = self.journal.clone();
+        let claims = self.claims.clone();
         let queue = &mut self.lanes[lane(entry.info.kind)];
         let limiter = queue.limiter.clone();
         queue.running += 1;
         let entry = self.tasks.get_mut(&id).expect("checked above");
         let token = CancellationToken::new();
         entry.worker = Some(token.clone());
+        let conflicts = Conflicts {
+            task: id,
+            tx: tx.clone(),
+            claims,
+            cancel: token.clone(),
+        };
         entry.samples.clear();
         let key = entry.info.key.clone();
         let warn: Box<dyn Fn(String) + Send + Sync> = Box::new(move |message| {
@@ -493,6 +654,7 @@ impl Manager {
                     limiter,
                     cancel: token,
                     warn,
+                    conflicts,
                 };
                 tokio::spawn(async move {
                     let result = upload.run().await;
@@ -511,6 +673,7 @@ impl Manager {
                     warn,
                     state: state.clone(),
                     journal,
+                    conflicts,
                 };
                 tokio::spawn(async move {
                     let result = download.run().await;
@@ -531,8 +694,7 @@ impl Manager {
             .download
             .as_ref()
             .map_or(entry.info.size, |d| d.lock().expect("download state poisoned").size);
-        let key = entry.info.key.clone();
-        let path = entry.info.local_path.display().to_string();
+        let info = entry.info.clone();
         match (state, result) {
             (TaskState::Running, Ok(())) => {
                 entry.progress.store(size, Ordering::Relaxed);
@@ -542,23 +704,21 @@ impl Manager {
                     speed: 0.0,
                 });
                 self.set_state(id, TaskState::Completed, None);
-                match kind {
-                    TaskKind::Upload => self.log(LogLevel::Info, format!("Uploaded {key}")),
-                    TaskKind::Download => {
-                        self.log(LogLevel::Info, format!("Downloaded {key} to {path}"));
-                        if let Some(j) = &self.journal {
-                            j.delete(vec![id]);
-                        }
+                self.release(&info);
+                if kind == TaskKind::Download {
+                    self.log(LogLevel::Info, format!("Downloaded {}", describe(&info)));
+                    if let Some(j) = &self.journal {
+                        j.delete(vec![id]);
                     }
                 }
             }
             (TaskState::Running, Err(Failure::Error(e))) => {
                 let verb = if kind == TaskKind::Upload { "Upload" } else { "Download" };
-                self.log(LogLevel::Error, format!("{verb} of {key} failed: {e}"));
+                self.log(LogLevel::Error, format!("{verb} of {} failed: {e}", info.key));
                 self.set_state(id, TaskState::Failed, Some(e));
             }
             (TaskState::Running, Err(Failure::Skipped(why))) => {
-                self.log(LogLevel::Warn, format!("Skipped {key}: {why}"));
+                self.log(LogLevel::Warn, format!("Skipped {}: {why}", info.key));
                 self.set_state(id, TaskState::Cancelled, Some(format!("Skipped: {why}")));
                 self.discard(id);
             }
@@ -603,5 +763,13 @@ impl Manager {
         for event in updates {
             self.emit(event);
         }
+    }
+}
+
+/// `bucket/key` for uploads, `key → local path` for downloads.
+fn describe(info: &TaskInfo) -> String {
+    match info.kind {
+        TaskKind::Upload => format!("{}/{}", info.bucket, info.key),
+        TaskKind::Download => format!("{} to {}", info.key, info.local_path.display()),
     }
 }

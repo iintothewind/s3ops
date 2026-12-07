@@ -1,7 +1,7 @@
 //! Integration tests against a local `rclone serve s3` (docs/design.md §12). Skipped with a
 //! message when `rclone` is not on PATH.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -14,7 +14,7 @@ use s3ops_core::events::{Command, Event};
 use s3ops_core::s3::{Matcher, Page, PropValue, S3Session, SearchChunk, UrlStatus};
 use s3ops_core::secrets::{Credentials, seal};
 use s3ops_core::service::CoreHandle;
-use s3ops_core::transfer::{TaskAction, TaskId, TaskState};
+use s3ops_core::transfer::{ConflictChoice, TaskAction, TaskId, TaskState};
 
 const ACCESS_KEY: &str = "s3ops";
 const SECRET_KEY: &str = "s3opssecret";
@@ -367,11 +367,14 @@ fn object_head_urls_presign_and_props() {
     assert_eq!(rows[0], ("Region".into(), PropValue::Value("us-east-1".into())));
 }
 
+/// Next event other than an Event log line.
 fn next_event(core: &CoreHandle) -> Event {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(e) = core.try_recv() {
-            return e;
+        match core.try_recv() {
+            Some(Event::Log { .. }) => continue,
+            Some(e) => return e,
+            None => {}
         }
         assert!(Instant::now() < deadline, "no event");
         std::thread::sleep(Duration::from_millis(10));
@@ -452,6 +455,8 @@ struct Tasks {
     /// Lowest progress reported since the entry was last cleared.
     lowest: HashMap<TaskId, u64>,
     logs: Vec<String>,
+    /// Unanswered conflict prompts: (prompt id, path).
+    prompts: VecDeque<(u64, String)>,
     max_running: usize,
 }
 
@@ -476,6 +481,10 @@ impl Tasks {
                 *low = (*low).min(bytes_done);
             }
             Event::Log { message, .. } => self.logs.push(message),
+            Event::ConflictPrompt { prompt_id, path, .. } => self.prompts.push_back((prompt_id, path)),
+            Event::TaskUpdated(info) => {
+                self.keys.insert(info.id, info.key);
+            }
             _ => {}
         }
     }
@@ -691,7 +700,6 @@ fn downloads_files_and_folders_in_ranges() {
         return;
     };
     let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
-    // TRF-9 until M5: an existing target is skipped and left alone.
     fs::write(local.path().join("x.txt"), b"mine").unwrap();
     let core = core_for(&server, download_settings());
     core.send(Command::EnqueueDownloads {
@@ -703,7 +711,17 @@ fn downloads_files_and_folders_in_ranges() {
     });
 
     let mut tasks = Tasks::default();
+    // TRF-9: the existing x.txt is reported once; Skip leaves it alone.
+    tasks.pump_until(&core, 60, |t| !t.prompts.is_empty());
+    let (prompt_id, path) = tasks.prompts.pop_front().unwrap();
+    assert!(path.ends_with("x.txt"), "{path}");
+    core.send(Command::ResolveConflict {
+        prompt_id,
+        choice: ConflictChoice::Skip,
+        apply_all: false,
+    });
     tasks.pump_until(&core, 60, |t| t.keys.len() == 13 && t.all_finished());
+    assert!(tasks.prompts.is_empty());
     let x = tasks.id("p/x.txt");
     assert_eq!(tasks.state_of(x), Some(TaskState::Cancelled));
     assert!(tasks.errors[&x].starts_with("Skipped"), "{:?}", tasks.errors);
@@ -722,6 +740,11 @@ fn downloads_files_and_folders_in_ranges() {
     assert_eq!(fs::read(a.join("n7.bin")).unwrap().len(), 200_007);
     assert!(!local.path().join("other").exists());
     assert!(no_part_files(local.path()));
+    // LOG-1: every state change is in the Event log.
+    for state in ["Queued", "Running", "Completed"] {
+        let line = format!("Download p/big.bin: {state}");
+        assert!(tasks.logs.contains(&line), "missing {line:?}");
+    }
 }
 
 #[test]
@@ -833,4 +856,141 @@ fn download_resumes_after_restart_and_restarts_on_change() {
     });
     tasks.pump_until(&core, 60, |t| t.state_of(third) == Some(TaskState::Completed));
     assert_eq!(fs::read(local.path().join("three").join("big.bin")).unwrap(), changed);
+}
+
+// --- conflicts and settings (M5) ------------------------------------------------------------
+
+impl Tasks {
+    /// Answers the next prompt with `choice`; returns its path.
+    fn answer(&mut self, core: &CoreHandle, choice: ConflictChoice, apply_all: bool) -> String {
+        self.pump_until(core, 60, |t| !t.prompts.is_empty());
+        let (prompt_id, path) = self.prompts.pop_front().unwrap();
+        core.send(Command::ResolveConflict {
+            prompt_id,
+            choice,
+            apply_all,
+        });
+        path
+    }
+}
+
+#[test]
+fn download_conflicts_overwrite_skip_rename_and_apply_to_all() {
+    let Some(server) = serve(|root| {
+        for name in ["a", "b", "c", "d"] {
+            let dir = root.join("cf").join("p");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{name}.txt")), format!("new {name}")).unwrap();
+        }
+    }) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(local.path().join(format!("{name}.txt")), b"old").unwrap();
+    }
+    let core = core_for(&server, download_settings());
+    core.send(Command::EnqueueDownloads {
+        bucket: "cf".into(),
+        root: "p/".into(),
+        files: Vec::new(),
+        prefixes: vec!["p/".into()],
+        target_dir: local.path().to_path_buf(),
+    });
+    let mut tasks = Tasks::default();
+    let name = |path: String| Path::new(&path).file_name().unwrap().to_string_lossy().into_owned();
+    let overwritten = name(tasks.answer(&core, ConflictChoice::Overwrite, false));
+    let renamed = name(tasks.answer(&core, ConflictChoice::Rename, false));
+    let skipped = name(tasks.answer(&core, ConflictChoice::Skip, true));
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 4 && t.all_finished());
+    // "Apply to all" answered the fourth conflict without asking.
+    assert!(tasks.prompts.is_empty(), "{:?}", tasks.prompts);
+    let content = |n: &str| fs::read_to_string(local.path().join(n)).unwrap();
+    let new = |n: &str| format!("new {}", n.trim_end_matches(".txt"));
+    assert_eq!(content(&overwritten), new(&overwritten));
+    assert_eq!(content(&renamed), "old");
+    let numbered = s3ops_core::transfer::numbered_name(&renamed, 1);
+    assert_eq!(content(&numbered), new(&renamed));
+    assert_eq!(content(&skipped), "old");
+    let fourth = ["a.txt", "b.txt", "c.txt", "d.txt"]
+        .into_iter()
+        .find(|n| ![&overwritten, &renamed, &skipped].contains(&&n.to_string()))
+        .unwrap();
+    assert_eq!(content(fourth), "old");
+    let skipped_tasks = tasks.errors.values().filter(|e| e.starts_with("Skipped")).count();
+    assert_eq!(skipped_tasks, 2, "{:?}", tasks.errors);
+    assert!(no_part_files(local.path()));
+}
+
+#[test]
+fn upload_conflicts_rename_to_a_free_key_and_overwrite() {
+    let Some(server) = serve(|root| {
+        let b = root.join("up");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("k.txt"), b"old").unwrap();
+        fs::write(b.join("k (1).txt"), b"old 1").unwrap();
+    }) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    fs::write(local.path().join("k.txt"), b"mine").unwrap();
+    let core = core_for(&server, upload_settings());
+    let upload = || Command::EnqueueUploads {
+        bucket: "up".into(),
+        prefix: String::new(),
+        paths: vec![local.path().join("k.txt")],
+    };
+    let stored = server.root.path().join("up");
+    let mut tasks = Tasks::default();
+
+    // Rename skips the taken "k (1).txt" and lands on "k (2).txt".
+    core.send(upload());
+    assert_eq!(tasks.answer(&core, ConflictChoice::Rename, false), "up/k.txt");
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 1 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert!(tasks.keys.values().any(|k| k == "k (2).txt"), "{:?}", tasks.keys);
+    assert_eq!(fs::read(stored.join("k (2).txt")).unwrap(), b"mine");
+    assert_eq!(fs::read(stored.join("k.txt")).unwrap(), b"old");
+    assert_eq!(fs::read(stored.join("k (1).txt")).unwrap(), b"old 1");
+
+    // Overwrite replaces the object.
+    core.send(upload());
+    tasks.answer(&core, ConflictChoice::Overwrite, false);
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 2 && t.all_finished());
+    assert_eq!(fs::read(stored.join("k.txt")).unwrap(), b"mine");
+}
+
+#[test]
+fn updated_settings_apply_to_files_started_afterwards() {
+    let Some(server) = serve(|root| {
+        for i in 0..6 {
+            random_file(&root.join("st").join(format!("f{i}.bin")), 300_000);
+        }
+    }) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let mut settings = download_settings();
+    settings.download.concurrent_files = 1;
+    settings.network.download_limit_kibps = 1024;
+    let core = core_for(&server, settings.clone());
+    let download = |dir: &str, files: std::ops::Range<usize>| Command::EnqueueDownloads {
+        bucket: "st".into(),
+        root: String::new(),
+        files: files.map(|i| (format!("f{i}.bin"), 300_000)).collect(),
+        prefixes: Vec::new(),
+        target_dir: local.path().join(dir),
+    };
+    let mut tasks = Tasks::default();
+    core.send(download("one", 0..3));
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 3 && t.all_finished());
+    assert_eq!(tasks.max_running, 1);
+
+    settings.download.concurrent_files = 3;
+    core.send(Command::UpdateSettings(settings));
+    tasks.max_running = 0;
+    core.send(download("two", 3..6));
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 6 && t.all_finished());
+    assert!(tasks.max_running >= 2, "still ran {} at once", tasks.max_running);
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
 }
