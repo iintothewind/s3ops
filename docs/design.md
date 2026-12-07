@@ -8,10 +8,10 @@ Crate versions are pinned to the latest stable at implementation time and record
 
 | Area | Crates | Notes |
 |---|---|---|
-| GUI | `eframe`, `egui`, `egui_extras` | `TableBuilder` for virtualized rows; drag-and-drop via `RawInput::dropped_files` (FIL-2) |
+| GUI | `eframe`, `egui`, `egui_extras` | Default features (wgpu renderer, `system_fonts`); `TableBuilder` for virtualized rows; drag-and-drop via `RawInput::dropped_files` (FIL-2) |
 | Native dialogs | `rfd` | `xdg-portal` feature on Linux (no GTK build dependency) |
 | Async runtime | `tokio` (multi-thread), `tokio-util` | Runtime owned by core on its own threads; `CancellationToken` |
-| S3 | `aws-config`, `aws-sdk-s3` | SigV4, presigning, `accelerate(true)`, `force_path_style`, `endpoint_url` |
+| S3 | `aws-sdk-s3` (`behavior-version-latest`; config built directly, no `aws-config` credential chain) | SigV4, presigning, `accelerate(true)`, `force_path_style`, `endpoint_url` |
 | Anonymous HTTP | `reqwest` | Public-URL HEAD check (FIL-5) |
 | Secrets | `keyring`, `argon2`, `chacha20poly1305`, `zeroize` | Native backends: Windows Credential Manager, macOS Keychain, Linux Secret Service (D-Bus) |
 | Bandwidth limiting | `governor` | Token bucket; one limiter per direction shared by all transfers |
@@ -265,18 +265,14 @@ Chunk rows are updated in batched transactions every 1 s or on pause. At startup
 
 ## 10. GUI layout
 
-- `egui::TopBottomPanel::top` — menu bar (Accounts, Buckets, Files, Tools, Help).
-- `egui::SidePanel::left` — bucket tree (resizable).
-- `egui::TopBottomPanel::bottom` — dock (resizable): Tasks, Properties, Headers, Event log as selectable-label tabs.
-- `egui::CentralPanel` — path bar, search box, file table, pager bar (FIL-7), toolbar, status line.
-- Keyboard: F5 refresh, Ctrl+U web URLs, Ctrl+P properties, Enter open, Backspace parent, Ctrl+A select all, Ctrl+F focus search. Shortcuts use `egui::Modifiers::command`, so Ctrl maps to Cmd on macOS (NFR-7).
-- Fonts (NFR-6): at startup probe these paths in order and add the first existing file as a fallback family; none found → default fonts + warning in Event log.
+eframe ≥ 0.37 API: `App::ui(&mut self, ui, frame)`, panels via `egui::Panel::{top, bottom, left}` and `egui::CentralPanel`, dialogs via `egui::Modal`. Renderer: eframe default (wgpu).
 
-  | OS | Candidates |
-  |---|---|
-  | Windows | `C:\Windows\Fonts\msyh.ttc`, `C:\Windows\Fonts\simsun.ttc` |
-  | macOS | `/System/Library/Fonts/PingFang.ttc`, `/System/Library/Fonts/STHeiti Light.ttc` |
-  | Linux | `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc`, `/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc` |
+- `Panel::top` — menu bar (Accounts, Buckets, Files, Tools, Help).
+- `Panel::left` — bucket tree (resizable).
+- `Panel::bottom` — dock (resizable): Tasks, Properties, Headers, Event log as selectable-label tabs.
+- `CentralPanel` — path bar, search box, file table, pager bar (FIL-7), toolbar, status line.
+- Keyboard: F5 refresh, Ctrl+U web URLs, Ctrl+P properties, Enter open, Backspace parent, Ctrl+A select all, Ctrl+F focus search. Shortcuts use `egui::Modifiers::COMMAND`, so Ctrl maps to Cmd on macOS (NFR-7).
+- Fonts (NFR-6): eframe's default `system_fonts` feature (`egui_system_font_provider`) asks the OS for a font covering any glyph egui's bundled fonts lack, through DirectWrite (Windows), CoreText (macOS) and fontconfig (Linux). No font paths are hard-coded.
 
 ## 10a. Platform abstraction (NFR-4, NFR-7)
 
@@ -285,10 +281,9 @@ Module `s3ops-core::platform`, `#[cfg]`-gated:
 | fn | Windows | Linux / macOS |
 |---|---|---|
 | `write_at(file, buf, offset)` | `std::os::windows::fs::FileExt::seek_write`, looped until the buffer is fully written | `std::os::unix::fs::FileExt::write_all_at` |
-| `cjk_font_candidates() -> &'static [&'static str]` | §10 table | §10 table |
 | `secret_backend_available() -> bool` | always true | macOS true; Linux probes Secret Service over D-Bus |
 
-Paths via `directories::ProjectDirs::from("dev", "s3ops", "s3ops")`:
+Paths (`platform::AppPaths::resolve`): if the environment variable `S3OPS_HOME` is set, config is `$S3OPS_HOME/config/config.toml` and data is `$S3OPS_HOME/data` (portable use, tests). Otherwise `directories::ProjectDirs::from("dev", "s3ops", "s3ops")`:
 
 | OS | Config dir |
 |---|---|
@@ -359,7 +354,7 @@ Each milestone ends with running `scripts/reclaim.ps1` / `scripts/reclaim.sh` (�
 | Milestone | Scope | Requirement IDs |
 |---|---|---|
 | M0 | Workspace, profiles and reclaim scripts (§10b), config, secrets, platform module (`s3ops-gui` and `events.rs` start in M1) | ACC-6, SET-1 (config model), NFR-4, NFR-5, NFR-7 |
-| M1 | Accounts UI, bucket tree, paged listing, fonts | ACC-1, ACC-2, ACC-3, ACC-4, ACC-5, BKT-1, BKT-3, FIL-1, FIL-7, NFR-1, NFR-2, NFR-6, NFR-8 |
+| M1 | Accounts UI, bucket tree, paged listing, system font fallback, `events.rs` + core service | ACC-1, ACC-2, ACC-3, ACC-4, ACC-5, BKT-1, BKT-3, FIL-1, FIL-7, NFR-1, NFR-2, NFR-6, NFR-8 |
 | M2 | Bucket properties, object Properties/Headers, web URLs, search | BKT-2, FIL-4, FIL-5, FIL-6 |
 | M3 | Transfer engine + uploads | FIL-2, TRF-1, TRF-2, TRF-3, TRF-7, TRF-8, TRF-10, NFR-3 |
 | M4 | Downloads + resume | FIL-3, TRF-4, TRF-5, TRF-6 |

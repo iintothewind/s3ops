@@ -21,6 +21,16 @@ pub enum CoreError {
     WrongPassword,
     #[error("encryption error: {0}")]
     Crypto(String),
+    /// S3 failure; `code` is the S3 error code when the service returned one.
+    #[error("{}", s3_text(.code.as_deref(), .message))]
+    S3 { code: Option<String>, message: String },
+}
+
+fn s3_text(code: Option<&str>, message: &str) -> String {
+    match code {
+        Some(code) if code != message => format!("{message} ({code})"),
+        _ => message.to_owned(),
+    }
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

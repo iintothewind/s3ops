@@ -227,13 +227,13 @@ impl Settings {
             5120,
         );
         check_range(&mut v, "download.chunk_size_mib", d.chunk_size_mib, 1, 1024);
-        if let Some(dir) = &d.default_dir {
-            if !dir.is_absolute() {
-                v.push(ConfigIssue {
-                    field: "download.default_dir".to_owned(),
-                    message: "must be an absolute path".to_owned(),
-                });
-            }
+        if let Some(dir) = &d.default_dir
+            && !dir.is_absolute()
+        {
+            v.push(ConfigIssue {
+                field: "download.default_dir".to_owned(),
+                message: "must be an absolute path".to_owned(),
+            });
         }
         check_range(&mut v, "network.max_retries", n.max_retries, 0, 20);
         check_range(&mut v, "network.retry_base_ms", n.retry_base_ms, 100, 60_000);

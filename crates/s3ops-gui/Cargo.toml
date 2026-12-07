@@ -1,0 +1,18 @@
+[package]
+name = "s3ops-gui"
+description = "s3ops desktop S3 client (egui)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "s3ops"
+path = "src/main.rs"
+
+[dependencies]
+s3ops-core.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

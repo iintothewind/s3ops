@@ -35,30 +35,6 @@ pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     }
 }
 
-/// CJK fallback fonts probed in order at startup (NFR-6).
-pub fn cjk_font_candidates() -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simsun.ttc"]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        &[
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-        ]
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-        ]
-    }
-}
-
 /// Whether the OS credential store can be used. On Linux this is false when no Secret
 /// Service is reachable over D-Bus; the UI then forces master-password mode (ACC-6).
 pub fn secret_backend_available() -> bool {
@@ -72,7 +48,25 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
 }
 
+/// Environment variable that relocates all s3ops files (portable use, tests).
+pub const HOME_ENV: &str = "S3OPS_HOME";
+
 impl AppPaths {
+    /// `$S3OPS_HOME/config/config.toml` and `$S3OPS_HOME/data` when set, else the OS locations.
+    pub fn resolve() -> Result<Self> {
+        match std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
+            Some(home) => Ok(Self::in_dir(PathBuf::from(home))),
+            None => Self::from_os(),
+        }
+    }
+
+    pub fn in_dir(home: PathBuf) -> Self {
+        Self {
+            config_file: home.join("config").join("config.toml"),
+            data_dir: home.join("data"),
+        }
+    }
+
     /// Windows `%APPDATA%\s3ops\s3ops\config`, Linux `~/.config/s3ops`,
     /// macOS `~/Library/Application Support/dev.s3ops.s3ops`.
     pub fn from_os() -> Result<Self> {
