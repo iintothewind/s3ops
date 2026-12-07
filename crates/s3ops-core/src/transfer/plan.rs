@@ -88,6 +88,70 @@ fn walk(dir: &Path, key: &str, out: &mut Vec<UploadEntry>) -> io::Result<()> {
     Ok(())
 }
 
+/// Ranged-GET chunk size (TRF-5): `chunk_mib` from `threshold_mib` on, else one chunk for the
+/// whole object. Never 0, so `parts` always terminates.
+pub fn chunk_size(object_size: u64, threshold_mib: u32, chunk_mib: u32) -> u64 {
+    if object_size >= u64::from(threshold_mib) * MIB {
+        (u64::from(chunk_mib) * MIB).max(1)
+    } else {
+        object_size.max(1)
+    }
+}
+
+/// An object and the local file it is downloaded to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadEntry {
+    pub key: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Local path of `key` under `dir`, relative to the selection root `root` (FIL-3): with root
+/// `p/`, key `p/a/b/c.txt` lands in `dir/a/b/c.txt`. `None` for folder markers. Each key
+/// segment is made safe identically on every OS (NFR-7) so a key can never escape `dir`.
+pub fn download_target(dir: &Path, root: &str, key: &str) -> Option<PathBuf> {
+    if key.is_empty() || key.ends_with('/') {
+        return None;
+    }
+    let relative = key.strip_prefix(root).unwrap_or(key);
+    let mut path = dir.to_path_buf();
+    for segment in relative.split('/') {
+        path.push(safe_segment(segment));
+    }
+    Some(path)
+}
+
+const RESERVED: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// One path component that is valid on Windows, Linux and macOS: no separators, no `.`/`..`,
+/// no characters or trailing dots/spaces Windows rejects, no reserved device names.
+fn safe_segment(segment: &str) -> String {
+    let mut name: String = segment
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    // Trailing dots/spaces (this also turns `.` and `..` into `_` / `__`).
+    let kept = name.trim_end_matches(['.', ' ']).len();
+    let trailing = name.len() - kept;
+    name.truncate(kept);
+    name.extend(std::iter::repeat_n('_', trailing));
+    if name.is_empty() {
+        return "_".to_owned();
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        name.insert(0, '_');
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +174,54 @@ mod tests {
         assert_eq!(p, [(0, 8 * MIB), (8 * MIB, 8 * MIB), (16 * MIB, 4 * MIB + 1)]);
         assert_eq!(parts(16 * MIB, 8 * MIB).len(), 2);
         assert_eq!(parts(0, 8 * MIB), [(0, 0)]);
+    }
+
+    #[test]
+    fn download_chunks() {
+        assert_eq!(chunk_size(16 * MIB, 16, 8), 8 * MIB);
+        assert_eq!(chunk_size(16 * MIB - 1, 16, 8), 16 * MIB - 1);
+        assert_eq!(chunk_size(0, 16, 8), 1);
+        assert_eq!(parts(20 * MIB, chunk_size(20 * MIB, 16, 8)).len(), 3);
+    }
+
+    #[test]
+    fn download_targets_keep_structure_below_the_root() {
+        let dir = Path::new("x");
+        assert_eq!(
+            download_target(dir, "p/", "p/a/b/c.txt"),
+            Some(dir.join("a").join("b").join("c.txt"))
+        );
+        assert_eq!(download_target(dir, "p/", "p/a/"), None);
+        assert_eq!(
+            download_target(dir, "q/", "p/视频 01.mp4"),
+            Some(dir.join("p").join("视频 01.mp4"))
+        );
+    }
+
+    #[test]
+    fn download_targets_never_escape_the_directory() {
+        let dir = Path::new("x");
+        let t = download_target(dir, "", "../../etc/passwd").unwrap();
+        assert_eq!(t, dir.join("__").join("__").join("etc").join("passwd"));
+        assert_eq!(
+            download_target(dir, "", "/abs//f").unwrap(),
+            dir.join("_").join("abs").join("_").join("f")
+        );
+        assert_eq!(download_target(dir, "", "a\\..\\b").unwrap(), dir.join("a_.._b"));
+        assert_eq!(download_target(dir, "", "./c:d").unwrap(), dir.join("_").join("c_d"));
+    }
+
+    #[test]
+    fn download_targets_are_valid_windows_names() {
+        let dir = Path::new("x");
+        assert_eq!(download_target(dir, "", "a?b*.txt ").unwrap(), dir.join("a_b_.txt_"));
+        assert_eq!(download_target(dir, "", "con.txt").unwrap(), dir.join("_con.txt"));
+        assert_eq!(download_target(dir, "", "LPT1").unwrap(), dir.join("_LPT1"));
+        assert_eq!(
+            download_target(dir, "", "console.txt").unwrap(),
+            dir.join("console.txt")
+        );
+        assert_eq!(download_target(dir, "", "tab\tname.").unwrap(), dir.join("tab_name_"));
     }
 
     #[test]

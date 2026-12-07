@@ -551,6 +551,30 @@ impl App {
         self.dock.tab = DockTab::Tasks;
     }
 
+    /// Downloads the selected files and folders into a chosen directory, keeping their paths
+    /// below the listed folder (FIL-3).
+    fn download_selection(&mut self) {
+        let Some(l) = &self.listing else { return };
+        let (files, prefixes) = self.table.selected_items();
+        if files.is_empty() && prefixes.is_empty() {
+            self.message = Some("Select files or folders to download.".into());
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().set_title("Download to folder");
+        if let Some(dir) = self.config.settings.download.effective_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(target_dir) = dialog.pick_folder() else { return };
+        self.core.send(Command::EnqueueDownloads {
+            bucket: l.bucket.clone(),
+            root: l.prefix.clone(),
+            files,
+            prefixes,
+            target_dir,
+        });
+        self.dock.tab = DockTab::Tasks;
+    }
+
     fn open(&mut self, row: RowKind) {
         let Some(bucket) = self.listing.as_ref().map(|l| l.bucket.clone()) else {
             return;
@@ -812,6 +836,12 @@ impl App {
                 );
                 let has_files = !self.table.selected_files().is_empty();
                 if ui
+                    .add_enabled(self.table.has_selection(), egui::Button::new("Download…"))
+                    .clicked()
+                {
+                    self.download_selection();
+                }
+                if ui
                     .add_enabled(has_files, egui::Button::new("Generate Web URLs…").shortcut_text(urls))
                     .clicked()
                 {
@@ -920,6 +950,7 @@ impl App {
         egui::Panel::bottom("file_footer").show(ui, |ui| {
             let mut goto = None;
             let mut refresh = false;
+            let mut download = false;
             if let Some(r) = &self.search.results {
                 ui.horizontal(|ui| {
                     if r.running {
@@ -972,6 +1003,12 @@ impl App {
                     });
                 });
                 if ui
+                    .add_enabled(self.table.has_selection(), egui::Button::new("⬇ Download"))
+                    .clicked()
+                {
+                    download = true;
+                }
+                if ui
                     .add_enabled(self.listing.is_some(), egui::Button::new("⟳ Refresh"))
                     .clicked()
                 {
@@ -987,6 +1024,9 @@ impl App {
             });
             if let Some(index) = goto {
                 self.goto_page(index);
+            }
+            if download {
+                self.download_selection();
             }
             if refresh {
                 self.refresh_listing();

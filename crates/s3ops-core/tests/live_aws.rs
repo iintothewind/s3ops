@@ -100,7 +100,7 @@ fn live_upload_multipart_cancel_and_cleanup() {
     use s3ops_core::events::{Command, Event};
     use s3ops_core::secrets::seal;
     use s3ops_core::service::CoreHandle;
-    use s3ops_core::transfer::{TaskAction, TaskState};
+    use s3ops_core::transfer::{TaskAction, TaskKind, TaskState};
 
     let bucket = env("S3OPS_TEST_BUCKET");
     let prefix = format!("s3ops-test/{}/", uuid::Uuid::new_v4());
@@ -136,11 +136,16 @@ fn live_upload_multipart_cancel_and_cleanup() {
     settings.upload.parts_per_file = 3;
     // Slow enough that the cancel arrives while parts are still in flight.
     settings.network.upload_limit_kibps = 4096;
+    settings.download.multithread_threshold_mib = 5;
+    settings.download.chunk_size_mib = 2;
+    settings.download.ranges_per_file = 3;
+    // About 3 s for 12 MiB, so a pause lands mid-download.
+    settings.network.download_limit_kibps = 4096;
     let mut account = Account::new("live", AccountKind::AmazonS3);
     let creds = Credentials::new(env("S3OPS_TEST_ACCESS_KEY"), env("S3OPS_TEST_SECRET_KEY"));
     account.secret = SecretRef::Master(seal("pw", &creds).unwrap());
     let account_id = account.id;
-    let core = CoreHandle::start(Arc::new(|| {})).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("data").join("transfers.db")).unwrap();
     core.send(Command::SetAccount { account, settings });
     core.send(Command::Unlock {
         account_id,
@@ -163,8 +168,12 @@ fn live_upload_multipart_cancel_and_cleanup() {
                 assert!(Instant::now() < deadline, "timed out: {:?}", self.states);
                 match core.try_recv() {
                     Some(Event::TaskAdded(info)) => {
-                        self.ids
-                            .insert(info.key.rsplit('/').next().unwrap().to_owned(), info.id);
+                        let name = info.key.rsplit('/').next().unwrap();
+                        let name = match info.kind {
+                            TaskKind::Upload => name.to_owned(),
+                            TaskKind::Download => format!("dl:{name}"),
+                        };
+                        self.ids.insert(name, info.id);
                     }
                     Some(Event::TaskState { id, state, error }) => {
                         assert!(state != TaskState::Failed, "task {id} failed: {error:?}");
@@ -191,6 +200,35 @@ fn live_upload_multipart_cancel_and_cleanup() {
     core.send(enqueue("multi part.bin"));
     seen.pump(&core, |s| s.state("multi part.bin") == Some(TaskState::Completed));
 
+    // Download the folder back in ranges, pausing once mid-way (FIL-3, TRF-5, TRF-6).
+    core.send(Command::EnqueueDownloads {
+        bucket: bucket.clone(),
+        root: "s3ops-test/".into(),
+        files: Vec::new(),
+        prefixes: vec![prefix.clone()],
+        target_dir: local.path().join("dl"),
+    });
+    seen.pump(&core, |s| {
+        s.ids
+            .get("dl:multi part.bin")
+            .and_then(|id| s.progress.get(id))
+            .is_some_and(|b| *b > 0)
+    });
+    let download_id = seen.ids["dl:multi part.bin"];
+    core.send(Command::TaskCtl {
+        id: download_id,
+        action: TaskAction::Pause,
+    });
+    seen.pump(&core, |s| s.states.get(&download_id) == Some(&TaskState::Paused));
+    core.send(Command::TaskCtl {
+        id: download_id,
+        action: TaskAction::Resume,
+    });
+    seen.pump(&core, |s| s.states.get(&download_id) == Some(&TaskState::Completed));
+    let uuid_dir = prefix.trim_start_matches("s3ops-test/").trim_end_matches('/');
+    let downloaded = std::fs::read(local.path().join("dl").join(uuid_dir).join("multi part.bin")).unwrap();
+    let downloaded_ok = downloaded == data;
+
     // Cancel a multipart upload mid-way: no object and no unfinished upload remains.
     core.send(enqueue("cancel.bin"));
     seen.pump(&core, |s| {
@@ -208,6 +246,7 @@ fn live_upload_multipart_cancel_and_cleanup() {
     std::thread::sleep(Duration::from_secs(3));
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(downloaded_ok, "downloaded file differs from the uploaded one");
         rt.block_on(async {
             let key = format!("{prefix}multi part.bin");
             let got = sdk.get_object().bucket(&bucket).key(&key).send().await.unwrap();

@@ -2,7 +2,9 @@
 //! [`Event`]s, so the GUI thread never waits on I/O (NFR-1).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -13,21 +15,26 @@ use crate::config::{Account, SecretRef, Settings};
 use crate::events::{Command, Event, ReqId};
 use crate::s3::{Matcher, S3Session};
 use crate::secrets::{Credentials, load_credentials};
-use crate::transfer::{LogLevel, Manager, ManagerHandle, Msg, upload_entries};
+use crate::transfer::{
+    DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, download_target, upload_entries,
+};
 use crate::{CoreError, Result};
 
 /// Wakes the GUI after events were queued (wraps `egui::Context::request_repaint`).
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
-/// GUI-side handle; dropping it shuts the core runtime down.
+/// GUI-side handle; dropping it shuts the core runtime down and flushes the transfer journal.
 pub struct CoreHandle {
     commands: mpsc::UnboundedSender<Command>,
     events: crossbeam_channel::Receiver<Event>,
-    _runtime: Runtime,
+    runtime: Option<Runtime>,
+    journal_writer: Option<JoinHandle<()>>,
 }
 
 impl CoreHandle {
-    pub fn start(repaint: Repaint) -> std::io::Result<Self> {
+    /// `journal_file` is the download journal (`transfers.db`, TRF-6). When it cannot be
+    /// opened, downloads still work but do not survive a restart; an error is logged.
+    pub fn start(repaint: Repaint, journal_file: &Path) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("s3ops-core")
@@ -35,10 +42,36 @@ impl CoreHandle {
         let (commands, rx) = mpsc::unbounded_channel();
         let (tx, events) = crossbeam_channel::unbounded();
         let emitter = Emitter { tx, repaint };
+        let journal_errors = emitter.clone();
+        let (restored, journal_writer) = match Journal::open(journal_file, move |message| {
+            journal_errors.emit(Event::Log {
+                level: LogLevel::Error,
+                message,
+            })
+        }) {
+            Ok(o) => (
+                Some(Restored {
+                    journal: o.journal,
+                    tasks: o.tasks,
+                    next_id: o.next_id,
+                }),
+                Some(o.writer),
+            ),
+            Err(e) => {
+                emitter.emit(Event::Log {
+                    level: LogLevel::Error,
+                    message: format!(
+                        "Cannot open the transfer journal {}: {e}; downloads will not resume after a restart",
+                        journal_file.display()
+                    ),
+                });
+                (None, None)
+            }
+        };
         let transfers = {
             let _guard = runtime.enter();
             let sink = emitter.clone();
-            Manager::spawn(Arc::new(move |event| sink.emit(event)))
+            Manager::spawn(Arc::new(move |event| sink.emit(event)), restored)
         };
         let dispatcher = Dispatcher {
             emitter,
@@ -52,7 +85,8 @@ impl CoreHandle {
         Ok(Self {
             commands,
             events,
-            _runtime: runtime,
+            runtime: Some(runtime),
+            journal_writer,
         })
     }
 
@@ -63,6 +97,17 @@ impl CoreHandle {
 
     pub fn try_recv(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+}
+
+impl Drop for CoreHandle {
+    fn drop(&mut self) {
+        // Stopping the runtime drops every journal sender; the writer then commits what it
+        // still holds and exits.
+        drop(self.runtime.take());
+        if let Some(writer) = self.journal_writer.take() {
+            let _ = writer.join();
+        }
     }
 }
 
@@ -253,6 +298,68 @@ impl Dispatcher {
                     }
                 });
             }
+            Command::EnqueueDownloads {
+                bucket,
+                root,
+                files,
+                prefixes,
+                target_dir,
+            } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Error,
+                        message: "Cannot download: no active account".into(),
+                    });
+                    return;
+                };
+                let (transfers, emitter) = (self.transfers.clone(), self.emitter.clone());
+                tokio::spawn(async move {
+                    let entry = |key: &str, size: u64| {
+                        download_target(&target_dir, &root, key).map(|path| DownloadEntry {
+                            key: key.to_owned(),
+                            path,
+                            size,
+                        })
+                    };
+                    let send = |entries: Vec<DownloadEntry>| {
+                        if !entries.is_empty() {
+                            transfers.send(Msg::EnqueueDownloads {
+                                session: session.clone(),
+                                bucket: bucket.clone(),
+                                entries,
+                            });
+                        }
+                    };
+                    send(files.iter().filter_map(|(key, size)| entry(key, *size)).collect());
+                    // Folders are expanded one listing page at a time, so a huge folder starts
+                    // downloading before it is fully listed (FIL-3).
+                    for prefix in prefixes {
+                        let mut found = 0;
+                        let listed = session
+                            .list_flat(&bucket, &prefix, |objects, _| {
+                                let entries: Vec<DownloadEntry> = objects
+                                    .iter()
+                                    .filter_map(|o| entry(o.key()?, o.size().unwrap_or(0).max(0) as u64))
+                                    .collect();
+                                found += entries.len();
+                                send(entries);
+                                true
+                            })
+                            .await;
+                        match listed {
+                            Err(e) => emitter.emit(Event::Log {
+                                level: LogLevel::Error,
+                                message: format!("Cannot list {prefix} for download: {e}"),
+                            }),
+                            Ok(()) if found == 0 => emitter.emit(Event::Log {
+                                level: LogLevel::Warn,
+                                message: format!("Nothing to download in {prefix}"),
+                            }),
+                            Ok(()) => {}
+                        }
+                    }
+                });
+            }
             Command::TaskCtl { id, action } => self.transfers.send(Msg::Ctl(id, action)),
             Command::TaskCtlAll(action) => self.transfers.send(Msg::CtlAll(action)),
             Command::CancelRequest { req_id } => {
@@ -298,6 +405,7 @@ impl Dispatcher {
     async fn set_account(&mut self, account: Account, settings: Settings) {
         self.pending = None;
         self.session = None;
+        self.transfers.send(Msg::Session(None));
         let account_id = account.id;
         if let Some((_, creds)) = self.unlocked.get(&account_id).filter(|(s, _)| *s == account.secret) {
             let creds = creds.clone();
@@ -327,7 +435,9 @@ impl Dispatcher {
 
     fn activate(&mut self, account: Account, settings: Settings, creds: Credentials) {
         let account_id = account.id;
-        self.session = Some(Arc::new(S3Session::new(account, settings, creds)));
+        let session = Arc::new(S3Session::new(account, settings, creds));
+        self.transfers.send(Msg::Session(Some(session.clone())));
+        self.session = Some(session);
         self.emitter.emit(Event::AccountReady { account_id });
     }
 

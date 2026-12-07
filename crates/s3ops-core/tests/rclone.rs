@@ -23,6 +23,14 @@ struct Server {
     child: Child,
     port: u16,
     root: tempfile::TempDir,
+    /// s3ops data dir (transfer journal) of the cores talking to this server.
+    data: tempfile::TempDir,
+}
+
+impl Server {
+    fn journal(&self) -> std::path::PathBuf {
+        self.data.path().join("transfers.db")
+    }
 }
 
 impl Drop for Server {
@@ -54,7 +62,13 @@ fn serve(seed: impl FnOnce(&Path)) -> Option<Server> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let server = Server { child, port, root };
+    let data = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let server = Server {
+        child,
+        port,
+        root,
+        data,
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < deadline, "rclone did not start");
@@ -186,7 +200,7 @@ fn cancelled_request_emits_nothing() {
     }) else {
         return;
     };
-    let core = CoreHandle::start(Arc::new(|| {})).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &server.journal()).unwrap();
     let list = |req_id| Command::ListPage {
         req_id,
         bucket: "big".into(),
@@ -368,17 +382,37 @@ fn next_event(core: &CoreHandle) -> Event {
 
 /// Core with an unlocked master-password account (no OS keyring involved).
 fn core_for(server: &Server, settings: Settings) -> CoreHandle {
-    let core = CoreHandle::start(Arc::new(|| {})).unwrap();
+    core_with(server, settings, &locked_account(server), &mut Tasks::default())
+}
+
+fn locked_account(server: &Server) -> Account {
     let mut acc = account(server.port);
     acc.secret = SecretRef::Master(seal("pw", &Credentials::new(ACCESS_KEY, SECRET_KEY)).unwrap());
+    acc
+}
+
+/// Starts a core on the server's journal and unlocks `acc`; task events restored from the
+/// journal on the way go to `tasks`.
+fn core_with(server: &Server, settings: Settings, acc: &Account, tasks: &mut Tasks) -> CoreHandle {
+    let core = CoreHandle::start(Arc::new(|| {}), &server.journal()).unwrap();
     let account_id = acc.id;
-    core.send(Command::SetAccount { account: acc, settings });
-    assert!(matches!(next_event(&core), Event::NeedMasterPassword { .. }));
+    core.send(Command::SetAccount {
+        account: acc.clone(),
+        settings,
+    });
+    let mut until = |core: &CoreHandle, want: fn(&Event) -> bool| loop {
+        let e = next_event(core);
+        if want(&e) {
+            break;
+        }
+        tasks.apply(e);
+    };
+    until(&core, |e| matches!(e, Event::NeedMasterPassword { .. }));
     core.send(Command::Unlock {
         account_id,
         password: "pw".into(),
     });
-    assert!(matches!(next_event(&core), Event::AccountReady { .. }));
+    until(&core, |e| matches!(e, Event::AccountReady { .. }));
     core
 }
 
@@ -415,6 +449,9 @@ struct Tasks {
     states: HashMap<TaskId, TaskState>,
     errors: HashMap<TaskId, String>,
     progress: HashMap<TaskId, u64>,
+    /// Lowest progress reported since the entry was last cleared.
+    lowest: HashMap<TaskId, u64>,
+    logs: Vec<String>,
     max_running: usize,
 }
 
@@ -435,7 +472,10 @@ impl Tasks {
             }
             Event::TaskProgress { id, bytes_done, .. } => {
                 self.progress.insert(id, bytes_done);
+                let low = self.lowest.entry(id).or_insert(bytes_done);
+                *low = (*low).min(bytes_done);
             }
+            Event::Log { message, .. } => self.logs.push(message),
             _ => {}
         }
     }
@@ -593,4 +633,204 @@ fn upload_to_missing_bucket_fails_with_error() {
     });
     tasks.pump_until(&core, 30, |t| t.state("x.bin") == Some(TaskState::Queued));
     tasks.pump_until(&core, 60, |t| t.state("x.bin") == Some(TaskState::Failed));
+}
+
+// --- downloads (M4) -------------------------------------------------------------------------
+
+impl Tasks {
+    /// Newest task for `key` (one key can be downloaded several times).
+    fn newest(&self, key: &str) -> TaskId {
+        *self
+            .keys
+            .iter()
+            .filter(|(_, k)| *k == key)
+            .map(|(id, _)| id)
+            .max()
+            .expect("task exists")
+    }
+
+    fn state_of(&self, id: TaskId) -> Option<TaskState> {
+        self.states.get(&id).copied()
+    }
+}
+
+fn download_settings() -> Settings {
+    let mut s = Settings::default();
+    s.download.concurrent_files = 3;
+    s.download.ranges_per_file = 3;
+    s.download.multithread_threshold_mib = 1;
+    s.download.chunk_size_mib = 1;
+    s.network.max_retries = 2;
+    s.network.retry_base_ms = 100;
+    s
+}
+
+fn no_part_files(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap().all(|e| {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().into_owned();
+        !name.ends_with(".s3ops-part") && (!e.file_type().unwrap().is_dir() || no_part_files(&e.path()))
+    })
+}
+
+#[test]
+fn downloads_files_and_folders_in_ranges() {
+    let mut seeded = HashMap::new();
+    let Some(server) = serve(|root| {
+        let b = root.join("dl");
+        seeded.insert("big", random_file(&b.join("p").join("big.bin"), 5 * 1024 * 1024 + 5));
+        seeded.insert("c", random_file(&b.join("p").join("a").join("b").join("c.txt"), 10));
+        seeded.insert("cjk", random_file(&b.join("p").join("a").join("视频 1.mp4"), 3000));
+        seeded.insert("empty", random_file(&b.join("p").join("a").join("empty.bin"), 0));
+        for i in 0..8 {
+            random_file(&b.join("p").join("a").join(format!("n{i}.bin")), 200_000 + i);
+        }
+        random_file(&b.join("p").join("x.txt"), 5);
+        random_file(&b.join("other").join("ignored.txt"), 5);
+    }) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    // TRF-9 until M5: an existing target is skipped and left alone.
+    fs::write(local.path().join("x.txt"), b"mine").unwrap();
+    let core = core_for(&server, download_settings());
+    core.send(Command::EnqueueDownloads {
+        bucket: "dl".into(),
+        root: "p/".into(),
+        files: vec![("p/big.bin".into(), 5 * 1024 * 1024 + 5), ("p/x.txt".into(), 5)],
+        prefixes: vec!["p/a/".into()],
+        target_dir: local.path().to_path_buf(),
+    });
+
+    let mut tasks = Tasks::default();
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 13 && t.all_finished());
+    let x = tasks.id("p/x.txt");
+    assert_eq!(tasks.state_of(x), Some(TaskState::Cancelled));
+    assert!(tasks.errors[&x].starts_with("Skipped"), "{:?}", tasks.errors);
+    tasks.errors.remove(&x);
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert!(tasks.max_running <= 3, "ran {} at once", tasks.max_running);
+    assert_eq!(fs::read(local.path().join("x.txt")).unwrap(), b"mine");
+
+    assert_eq!(fs::read(local.path().join("big.bin")).unwrap(), seeded["big"]);
+    assert_eq!(tasks.progress[&tasks.id("p/big.bin")], seeded["big"].len() as u64);
+    // FIL-3 AC: folder p/a/ lands as <target>/a/b/c.txt.
+    let a = local.path().join("a");
+    assert_eq!(fs::read(a.join("b").join("c.txt")).unwrap(), seeded["c"]);
+    assert_eq!(fs::read(a.join("视频 1.mp4")).unwrap(), seeded["cjk"]);
+    assert_eq!(fs::read(a.join("empty.bin")).unwrap(), seeded["empty"]);
+    assert_eq!(fs::read(a.join("n7.bin")).unwrap().len(), 200_007);
+    assert!(!local.path().join("other").exists());
+    assert!(no_part_files(local.path()));
+}
+
+#[test]
+fn download_resumes_after_restart_and_restarts_on_change() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let mut original = Vec::new();
+    let Some(server) = serve(|root| original = random_file(&root.join("dl").join("big.bin"), SIZE)) else {
+        return;
+    };
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let mut settings = download_settings();
+    settings.download.ranges_per_file = 2;
+    settings.network.download_limit_kibps = 2048; // 8 MiB take about 4 s
+    let acc = locked_account(&server);
+    let download = |dir: &str| Command::EnqueueDownloads {
+        bucket: "dl".into(),
+        root: String::new(),
+        files: vec![("big.bin".into(), SIZE as u64)],
+        prefixes: Vec::new(),
+        target_dir: local.path().join(dir),
+    };
+
+    // 1. Kill the app mid-download (drop the core; the journal survives).
+    let mut tasks = Tasks::default();
+    let core = core_with(&server, settings.clone(), &acc, &mut tasks);
+    core.send(download("one"));
+    tasks.pump_until(&core, 30, |t| {
+        t.keys.len() == 1 && t.progress.get(&t.id("big.bin")).is_some_and(|b| *b >= 3 * 1024 * 1024)
+    });
+    // Chunk rows are committed at least once per second.
+    std::thread::sleep(Duration::from_millis(1200));
+    let id = tasks.id("big.bin");
+    drop(core);
+    let target = local.path().join("one").join("big.bin");
+    assert!(!target.exists());
+    assert!(local.path().join("one").join("big.bin.s3ops-part").exists());
+
+    // 2. Restart: the task comes back Paused with its finished chunks; Resume fetches only the
+    //    missing ones and the result is byte-identical (TRF-6 AC).
+    let mut tasks = Tasks::default();
+    let core = core_with(&server, settings.clone(), &acc, &mut tasks);
+    tasks.pump_until(&core, 10, |t| {
+        t.state_of(id) == Some(TaskState::Paused) && t.progress.contains_key(&id)
+    });
+    let restored = tasks.progress[&id];
+    assert!(restored >= 1024 * 1024, "restored only {restored} bytes");
+    tasks.lowest.clear();
+    core.send(Command::TaskCtl {
+        id,
+        action: TaskAction::Resume,
+    });
+    tasks.pump_until(&core, 60, |t| t.state_of(id) == Some(TaskState::Completed));
+    assert!(tasks.lowest[&id] >= restored, "resume started over: {:?}", tasks.lowest);
+    assert_eq!(fs::read(&target).unwrap(), original);
+    assert!(no_part_files(local.path()));
+
+    // 3. The object changes while paused: the partial data is discarded and the download
+    //    restarts from zero with the new content.
+    core.send(download("two"));
+    tasks.pump_until(&core, 30, |t| {
+        let newest = t.newest("big.bin");
+        newest > id && t.progress.get(&newest).is_some_and(|b| *b >= 2 * 1024 * 1024)
+    });
+    let second = tasks.newest("big.bin");
+    core.send(Command::TaskCtl {
+        id: second,
+        action: TaskAction::Pause,
+    });
+    tasks.pump_until(&core, 30, |t| t.state_of(second) == Some(TaskState::Paused));
+    // Same size, different content: only the ETag tells.
+    let mut changed = original.clone();
+    changed[0] ^= 0xff;
+    changed[SIZE - 1] ^= 0xff;
+    fs::write(server.root.path().join("dl").join("big.bin"), &changed).unwrap();
+    core.send(Command::TaskCtl {
+        id: second,
+        action: TaskAction::Resume,
+    });
+    tasks.pump_until(&core, 60, |t| t.state_of(second) == Some(TaskState::Completed));
+    assert_eq!(fs::read(local.path().join("two").join("big.bin")).unwrap(), changed);
+    assert!(
+        tasks.logs.iter().any(|l| l.contains("changed on the server")),
+        "{:?}",
+        tasks.logs
+    );
+
+    // 4. Cancel drops the partial file; Retry starts from zero and completes.
+    core.send(download("three"));
+    tasks.pump_until(&core, 30, |t| {
+        let id = t.newest("big.bin");
+        id > second && t.progress.get(&id).is_some_and(|b| *b > 0)
+    });
+    let third = tasks.newest("big.bin");
+    core.send(Command::TaskCtl {
+        id: third,
+        action: TaskAction::Cancel,
+    });
+    tasks.pump_until(&core, 30, |t| t.state_of(third) == Some(TaskState::Cancelled));
+    let part = local.path().join("three").join("big.bin.s3ops-part");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while part.exists() {
+        assert!(Instant::now() < deadline, "cancel kept the partial file");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tasks.pump_until(&core, 10, |t| t.progress[&third] == 0);
+    core.send(Command::TaskCtl {
+        id: third,
+        action: TaskAction::Retry,
+    });
+    tasks.pump_until(&core, 60, |t| t.state_of(third) == Some(TaskState::Completed));
+    assert_eq!(fs::read(local.path().join("three").join("big.bin")).unwrap(), changed);
 }

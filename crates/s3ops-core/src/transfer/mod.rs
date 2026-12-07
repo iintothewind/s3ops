@@ -1,6 +1,8 @@
-//! Transfer engine (TRF-1..TRF-10): task queue, uploads, progress, retries.
+//! Transfer engine (TRF-1..TRF-10): task queue, uploads, downloads, journal, progress, retries.
 
 mod body;
+mod download;
+mod journal;
 mod manager;
 mod plan;
 mod retry;
@@ -12,8 +14,11 @@ use std::path::PathBuf;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 
 pub use body::RateLimiter;
-pub(crate) use manager::{Manager, ManagerHandle, Msg};
-pub use plan::{MAX_PARTS, MIB, UploadEntry, part_size, parts, upload_entries};
+pub(crate) use journal::Journal;
+pub(crate) use manager::{Manager, ManagerHandle, Msg, Restored};
+pub use plan::{
+    DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, download_target, part_size, parts, upload_entries,
+};
 pub use retry::{backoff_cap, retryable_response};
 
 pub type TaskId = u64;
@@ -76,6 +81,8 @@ pub enum LogLevel {
 #[derive(Debug)]
 pub(crate) enum Failure {
     Cancelled,
+    /// Download target already exists (TRF-9 until the conflict prompt lands in M5).
+    Skipped(String),
     Error(String),
 }
 
@@ -96,6 +103,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("cancelled"),
+            Self::Skipped(why) => write!(f, "skipped: {why}"),
             Self::Error(e) => f.write_str(e),
         }
     }

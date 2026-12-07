@@ -27,6 +27,7 @@ egui_extras = "0.38"
 getrandom = "0.4"
 globset = "0.4"
 percent-encoding = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tokio-util = "0.7"

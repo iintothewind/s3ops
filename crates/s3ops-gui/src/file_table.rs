@@ -215,6 +215,24 @@ impl FileTable {
             .collect()
     }
 
+    /// True when a file or folder is selected.
+    pub fn has_selection(&self) -> bool {
+        self.selected.iter().any(|&i| self.rows[i].kind != RowKind::Parent)
+    }
+
+    /// Selected files as `(key, size)` and selected folders as prefixes (FIL-3).
+    pub fn selected_items(&self) -> (Vec<(String, u64)>, Vec<String>) {
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        for &i in &self.selected {
+            match &self.rows[i].kind {
+                RowKind::File(key) => files.push((key.clone(), self.rows[i].size)),
+                RowKind::Folder(prefix) => folders.push(prefix.clone()),
+                RowKind::Parent => {}
+            }
+        }
+        (files, folders)
+    }
+
     fn apply_sort(&mut self) {
         let (column, ascending) = self.sort.unwrap_or((SortColumn::Name, true));
         let rank = |k: &RowKind| match k {

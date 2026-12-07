@@ -21,6 +21,7 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    let journal_file = paths.journal_file();
     let store = ConfigStore::new(paths.config_file);
     let loaded = store.load().map_err(|e| e.to_string());
 
@@ -36,7 +37,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            let core = CoreHandle::start(Arc::new(move || ctx.request_repaint()))?;
+            let core = CoreHandle::start(Arc::new(move || ctx.request_repaint()), &journal_file)?;
             Ok(Box::new(app::App::new(core, store, loaded)))
         }),
     )

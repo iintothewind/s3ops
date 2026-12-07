@@ -37,7 +37,7 @@ pub fn backoff_cap(attempt: u32, base_ms: u32, max_ms: u32) -> Duration {
 }
 
 /// Delay with jitter in [cap/2, cap] so parallel parts do not retry in lockstep.
-fn backoff(attempt: u32, net: &NetworkSettings) -> Duration {
+pub(super) fn backoff(attempt: u32, net: &NetworkSettings) -> Duration {
     let cap = backoff_cap(attempt, net.retry_base_ms, net.retry_max_ms);
     let fraction = 0.5 + f64::from(getrandom::u32().unwrap_or(u32::MAX / 2)) / f64::from(u32::MAX) / 2.0;
     cap.mul_f64(fraction)

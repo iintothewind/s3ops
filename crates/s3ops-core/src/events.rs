@@ -73,6 +73,16 @@ pub enum Command {
         prefix: String,
         paths: Vec<PathBuf>,
     },
+    /// Queue downloads into `target_dir` (FIL-3): `files` as `(key, size)`, and every object
+    /// below each of `prefixes`, listed in the background. Local paths are the keys relative
+    /// to `root` (the listed folder).
+    EnqueueDownloads {
+        bucket: String,
+        root: String,
+        files: Vec<(String, u64)>,
+        prefixes: Vec<String>,
+        target_dir: PathBuf,
+    },
     TaskCtl {
         id: TaskId,
         action: TaskAction,

@@ -3,7 +3,7 @@
 use globset::{GlobBuilder, GlobMatcher};
 
 use super::ObjectInfo;
-use super::session::{S3Session, object_info, s3_error};
+use super::session::{S3Session, object_info};
 use crate::Result;
 
 /// Case-insensitive key matcher. Patterns without `/` match the file name; patterns with `/`
@@ -75,21 +75,11 @@ impl S3Session {
         max_results: usize,
         mut on_chunk: impl FnMut(SearchChunk),
     ) -> Result<()> {
-        let region = self.bucket_region(bucket).await?;
-        let client = self.client(&region, false);
-        let (mut token, mut scanned, mut found) = (None, 0u64, 0usize);
-        loop {
-            let out = client
-                .list_objects_v2()
-                .bucket(bucket)
-                .prefix(prefix)
-                .set_continuation_token(token.take())
-                .send()
-                .await
-                .map_err(s3_error)?;
-            scanned += out.contents().len() as u64;
+        let (mut scanned, mut found) = (0u64, 0usize);
+        self.list_flat(bucket, prefix, |objects, last| {
+            scanned += objects.len() as u64;
             let mut matches = Vec::new();
-            for object in out.contents() {
+            for object in objects {
                 if found == max_results {
                     break;
                 }
@@ -103,22 +93,16 @@ impl S3Session {
                 }
             }
             let limit_reached = found == max_results;
-            token = if out.is_truncated() == Some(true) {
-                out.next_continuation_token().map(str::to_owned)
-            } else {
-                None
-            };
-            let done = token.is_none() || limit_reached;
+            let done = last || limit_reached;
             on_chunk(SearchChunk {
                 matches,
                 scanned,
                 done,
                 limit_reached,
             });
-            if done {
-                return Ok(());
-            }
-        }
+            !done
+        })
+        .await
     }
 }
 

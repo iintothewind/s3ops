@@ -195,6 +195,42 @@ impl S3Session {
         }
     }
 
+    /// Client for the region that serves `bucket`.
+    pub(crate) async fn bucket_client(&self, bucket: &str) -> Result<Client> {
+        let region = self.bucket_region(bucket).await?;
+        Ok(self.client(&region, false))
+    }
+
+    /// Every key under `prefix` (no delimiter), one ListObjectsV2 call at a time (FIL-3,
+    /// FIL-4). `on_page(objects, last)` returns false to stop early.
+    pub(crate) async fn list_flat(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        mut on_page: impl FnMut(&[aws_sdk_s3::types::Object], bool) -> bool,
+    ) -> Result<()> {
+        let client = self.bucket_client(bucket).await?;
+        let mut token = None;
+        loop {
+            let out = client
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(prefix)
+                .set_continuation_token(token.take())
+                .send()
+                .await
+                .map_err(s3_error)?;
+            token = if out.is_truncated() == Some(true) {
+                out.next_continuation_token().map(str::to_owned)
+            } else {
+                None
+            };
+            if !on_page(out.contents(), token.is_none()) || token.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
     fn remember_region(&self, bucket: &str, region: &str) {
         self.regions
             .lock()

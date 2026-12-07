@@ -1,17 +1,21 @@
-//! Task queue (TRF-1, TRF-2, TRF-8): owns every task, starts up to `concurrent_files` at a
-//! time, applies Pause/Resume/Cancel/Retry and reports progress at ≤ 10 Hz.
+//! Task queue (TRF-1, TRF-2, TRF-4, TRF-8): owns every task, runs uploads and downloads in two
+//! lanes with their own `concurrent_files` and bandwidth limit, applies Pause/Resume/Cancel/Retry,
+//! journals downloads (TRF-6) and reports progress at ≤ 10 Hz.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::body::RateLimiter;
-use super::plan::UploadEntry;
+use super::download::{Download, part_path};
+use super::journal::{Journal, NewTask, Progress, Stored};
+use super::plan::{DownloadEntry, UploadEntry};
 use super::upload::Upload;
 use super::{Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
 use crate::events::Event;
@@ -23,10 +27,17 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
 pub(crate) enum Msg {
+    /// The active account changed; restored downloads of that account run with this session.
+    Session(Option<Arc<S3Session>>),
     Enqueue {
         session: Arc<S3Session>,
         bucket: String,
         entries: Vec<UploadEntry>,
+    },
+    EnqueueDownloads {
+        session: Arc<S3Session>,
+        bucket: String,
+        entries: Vec<DownloadEntry>,
     },
     Ctl(TaskId, TaskAction),
     CtlAll(TaskAllAction),
@@ -47,45 +58,133 @@ impl ManagerHandle {
     }
 }
 
+/// Journal state restored at startup.
+pub(crate) struct Restored {
+    pub journal: Journal,
+    pub tasks: Vec<Stored>,
+    pub next_id: TaskId,
+}
+
 struct Entry {
     info: TaskInfo,
-    session: Arc<S3Session>,
+    account_id: Uuid,
+    /// Session the task was queued with; `None` for downloads restored from the journal.
+    session: Option<Arc<S3Session>>,
     state: TaskState,
     progress: Arc<AtomicU64>,
     /// `Some` while a worker for this task is alive (it may still be aborting after Pause).
     worker: Option<CancellationToken>,
     samples: VecDeque<(Instant, u64)>,
+    /// Downloads only: object version and finished chunks.
+    download: Option<Arc<Mutex<Progress>>>,
+}
+
+/// One FIFO queue with its own concurrency and bandwidth limit.
+struct Lane {
+    queue: VecDeque<TaskId>,
+    running: usize,
+    max_running: usize,
+    limit_kibps: u32,
+    limiter: Option<Arc<RateLimiter>>,
+}
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            running: 0,
+            max_running: 1,
+            limit_kibps: 0,
+            limiter: None,
+        }
+    }
+
+    /// Applies settings to files started from now on (SET-1).
+    fn configure(&mut self, concurrent_files: u32, limit_kibps: u32) {
+        self.max_running = concurrent_files.max(1) as usize;
+        if limit_kibps != self.limit_kibps {
+            self.limit_kibps = limit_kibps;
+            self.limiter = RateLimiter::new(limit_kibps);
+        }
+    }
+}
+
+fn lane(kind: TaskKind) -> usize {
+    match kind {
+        TaskKind::Upload => 0,
+        TaskKind::Download => 1,
+    }
 }
 
 pub(crate) struct Manager {
     tasks: BTreeMap<TaskId, Entry>,
-    queue: VecDeque<TaskId>,
-    running: usize,
-    max_running: usize,
+    lanes: [Lane; 2],
+    active: Option<Arc<S3Session>>,
     next_id: TaskId,
-    limit_kibps: u32,
-    limiter: Option<Arc<RateLimiter>>,
+    journal: Option<Journal>,
     sink: Sink,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
 impl Manager {
-    /// Starts the manager on the current tokio runtime.
-    pub fn spawn(sink: Sink) -> ManagerHandle {
+    /// Starts the manager on the current tokio runtime with the downloads restored from the
+    /// journal (Paused or Failed).
+    pub fn spawn(sink: Sink, restored: Option<Restored>) -> ManagerHandle {
         let (tx, rx) = mpsc::unbounded_channel();
-        let manager = Self {
+        let (journal, stored, next_id) = match restored {
+            Some(r) => (Some(r.journal), r.tasks, r.next_id),
+            None => (None, Vec::new(), 1),
+        };
+        let mut manager = Self {
             tasks: BTreeMap::new(),
-            queue: VecDeque::new(),
-            running: 0,
-            max_running: 1,
-            next_id: 1,
-            limit_kibps: 0,
-            limiter: None,
+            lanes: [Lane::new(), Lane::new()],
+            active: None,
+            next_id,
+            journal,
             sink,
             tx: tx.clone(),
         };
+        for s in stored {
+            manager.restore(s);
+        }
         tokio::spawn(manager.run(rx));
         ManagerHandle { tx }
+    }
+
+    fn restore(&mut self, s: Stored) {
+        let info = TaskInfo {
+            id: s.id,
+            kind: TaskKind::Download,
+            bucket: s.bucket,
+            key: s.key,
+            local_path: s.local_path,
+            size: s.size,
+        };
+        let done = s.progress.done_bytes();
+        self.emit(Event::TaskAdded(info.clone()));
+        self.emit(Event::TaskState {
+            id: s.id,
+            state: s.state,
+            error: s.error,
+        });
+        self.emit(Event::TaskProgress {
+            id: s.id,
+            bytes_done: done,
+            speed: 0.0,
+        });
+        self.tasks.insert(
+            s.id,
+            Entry {
+                info,
+                account_id: s.account_id,
+                session: None,
+                state: s.state,
+                progress: Arc::new(AtomicU64::new(done)),
+                worker: None,
+                samples: VecDeque::new(),
+                download: Some(Arc::new(Mutex::new(s.progress))),
+            },
+        );
     }
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
@@ -97,7 +196,7 @@ impl Manager {
                     Some(msg) => self.handle(msg),
                     None => break,
                 },
-                _ = tick.tick(), if self.running > 0 => self.report_progress(),
+                _ = tick.tick(), if self.lanes.iter().any(|l| l.running > 0) => self.report_progress(),
             }
         }
     }
@@ -113,47 +212,74 @@ impl Manager {
     fn set_state(&mut self, id: TaskId, state: TaskState, error: Option<String>) {
         if let Some(entry) = self.tasks.get_mut(&id) {
             entry.state = state;
+            if entry.info.kind == TaskKind::Download
+                && let Some(j) = &self.journal
+            {
+                j.state(id, state, error.clone());
+            }
             self.emit(Event::TaskState { id, state, error });
         }
     }
 
+    fn configure(&mut self, session: &S3Session) {
+        let s = session.settings();
+        self.lanes[0].configure(s.upload.concurrent_files, s.network.upload_limit_kibps);
+        self.lanes[1].configure(s.download.concurrent_files, s.network.download_limit_kibps);
+    }
+
+    fn add(&mut self, info: TaskInfo, session: &Arc<S3Session>, download: Option<Progress>) {
+        let id = info.id;
+        self.emit(Event::TaskAdded(info.clone()));
+        self.lanes[lane(info.kind)].queue.push_back(id);
+        self.tasks.insert(
+            id,
+            Entry {
+                info,
+                account_id: session.account().id,
+                session: Some(session.clone()),
+                state: TaskState::Queued,
+                progress: Arc::default(),
+                worker: None,
+                samples: VecDeque::new(),
+                download: download.map(|p| Arc::new(Mutex::new(p))),
+            },
+        );
+    }
+
     fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Session(session) => {
+                if let Some(s) = &session {
+                    self.configure(s);
+                }
+                self.active = session;
+            }
             Msg::Enqueue {
                 session,
                 bucket,
                 entries,
             } => {
-                let settings = session.settings();
-                self.max_running = settings.upload.concurrent_files.max(1) as usize;
-                if settings.network.upload_limit_kibps != self.limit_kibps || self.limiter.is_none() {
-                    self.limit_kibps = settings.network.upload_limit_kibps;
-                    self.limiter = RateLimiter::new(self.limit_kibps);
-                }
+                self.configure(&session);
                 for e in entries {
-                    let id = self.next_id;
-                    self.next_id += 1;
                     let info = TaskInfo {
-                        id,
+                        id: self.take_id(),
                         kind: TaskKind::Upload,
                         bucket: bucket.clone(),
                         key: e.key,
                         local_path: e.path,
                         size: e.size,
                     };
-                    self.emit(Event::TaskAdded(info.clone()));
-                    self.tasks.insert(
-                        id,
-                        Entry {
-                            info,
-                            session: session.clone(),
-                            state: TaskState::Queued,
-                            progress: Arc::default(),
-                            worker: None,
-                            samples: VecDeque::new(),
-                        },
-                    );
-                    self.queue.push_back(id);
+                    self.add(info, &session, None);
+                }
+            }
+            Msg::EnqueueDownloads {
+                session,
+                bucket,
+                entries,
+            } => {
+                self.configure(&session);
+                for e in entries {
+                    self.enqueue_download(&session, &bucket, e);
                 }
             }
             Msg::Ctl(id, action) => self.control(id, action),
@@ -165,8 +291,16 @@ impl Manager {
                         .filter(|(_, e)| matches!(e.state, TaskState::Completed | TaskState::Cancelled))
                         .map(|(id, _)| *id)
                         .collect();
+                    let mut journaled = Vec::new();
                     for id in &done {
-                        self.tasks.remove(id);
+                        if let Some(e) = self.tasks.remove(id)
+                            && e.info.kind == TaskKind::Download
+                        {
+                            journaled.push(*id);
+                        }
+                    }
+                    if let Some(j) = &self.journal {
+                        j.delete(journaled);
                     }
                     self.emit(Event::TasksRemoved(done));
                 } else {
@@ -195,6 +329,56 @@ impl Manager {
         self.schedule();
     }
 
+    fn take_id(&mut self) -> TaskId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn enqueue_download(&mut self, session: &Arc<S3Session>, bucket: &str, e: DownloadEntry) {
+        // Two tasks writing one file would corrupt it.
+        let busy = self.tasks.values().any(|t| {
+            t.info.kind == TaskKind::Download
+                && t.info.local_path == e.path
+                && !matches!(t.state, TaskState::Completed | TaskState::Cancelled)
+        });
+        if busy {
+            self.log(
+                LogLevel::Warn,
+                format!("Skipped {}: {} is already being downloaded", e.key, e.path.display()),
+            );
+            return;
+        }
+        // The journal stores paths as text.
+        let Some(path_text) = e.path.to_str() else {
+            self.log(
+                LogLevel::Error,
+                format!("Skipped {}: {} is not valid UTF-8", e.key, e.path.display()),
+            );
+            return;
+        };
+        let id = self.take_id();
+        if let Some(j) = &self.journal {
+            j.insert(NewTask {
+                id,
+                account_id: session.account().id,
+                bucket,
+                key: &e.key,
+                local_path: path_text,
+                size: e.size,
+            });
+        }
+        let info = TaskInfo {
+            id,
+            kind: TaskKind::Download,
+            bucket: bucket.to_owned(),
+            key: e.key,
+            local_path: e.path,
+            size: e.size,
+        };
+        self.add(info, session, Some(Progress::default()));
+    }
+
     fn control(&mut self, id: TaskId, action: TaskAction) {
         let Some(entry) = self.tasks.get(&id) else { return };
         let (state, has_worker) = (entry.state, entry.worker.is_some());
@@ -213,62 +397,142 @@ impl Manager {
         {
             token.cancel();
         }
+        let kind = entry.info.kind;
         self.set_state(id, next, None);
-        // A task whose previous worker is still winding down is queued when that worker ends.
-        if next == TaskState::Queued && !has_worker {
-            self.queue.push_back(id);
-        }
-    }
-
-    fn schedule(&mut self) {
-        while self.running < self.max_running {
-            let Some(id) = self.queue.pop_front() else { break };
-            if self
-                .tasks
-                .get(&id)
-                .is_some_and(|e| e.state == TaskState::Queued && e.worker.is_none())
-            {
-                self.start(id);
+        // A task whose previous worker is still winding down is queued / discarded when that
+        // worker ends.
+        if !has_worker {
+            match next {
+                TaskState::Queued => self.lanes[lane(kind)].queue.push_back(id),
+                TaskState::Cancelled => self.discard(id),
+                _ => {}
             }
         }
     }
 
-    fn start(&mut self, id: TaskId) {
-        let sink = self.sink.clone();
-        let limiter = self.limiter.clone();
-        let tx = self.tx.clone();
-        let Some(entry) = self.tasks.get_mut(&id) else { return };
-        let token = CancellationToken::new();
-        entry.worker = Some(token.clone());
+    /// A cancelled download keeps nothing: its partial file and journaled chunks are dropped,
+    /// so Retry starts from zero.
+    fn discard(&mut self, id: TaskId) {
+        let Some(entry) = self.tasks.get(&id) else { return };
+        let Some(download) = &entry.download else { return };
+        *download.lock().expect("download state poisoned") = Progress::default();
         entry.progress.store(0, Ordering::Relaxed);
-        entry.samples.clear();
-        let key = entry.info.key.clone();
-        let upload = Upload {
-            session: entry.session.clone(),
-            task: entry.info.clone(),
-            progress: entry.progress.clone(),
-            limiter,
-            cancel: token,
-            warn: Box::new(move |message| {
-                sink(Event::Log {
-                    level: LogLevel::Warn,
-                    message: format!("{key}: {message}"),
-                })
-            }),
-        };
-        self.running += 1;
-        self.set_state(id, TaskState::Running, None);
-        tokio::spawn(async move {
-            let result = upload.run().await;
-            let _ = tx.send(Msg::Finished { id, result });
+        if let Some(j) = &self.journal {
+            j.begin(id, &Progress::default());
+        }
+        let part = part_path(&entry.info.local_path);
+        if let Err(e) = std::fs::remove_file(&part)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.log(LogLevel::Warn, format!("Could not delete {}: {e}", part.display()));
+        }
+        self.emit(Event::TaskProgress {
+            id,
+            bytes_done: 0,
+            speed: 0.0,
         });
     }
 
+    fn schedule(&mut self) {
+        for index in 0..self.lanes.len() {
+            while self.lanes[index].running < self.lanes[index].max_running {
+                let Some(id) = self.lanes[index].queue.pop_front() else {
+                    break;
+                };
+                if self
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|e| e.state == TaskState::Queued && e.worker.is_none())
+                {
+                    self.start(id);
+                }
+            }
+        }
+    }
+
+    /// The session a task runs with: the active one when it belongs to the task's account (so
+    /// edited keys apply), else the one it was queued with.
+    fn session_for(&self, entry: &Entry) -> Option<Arc<S3Session>> {
+        self.active
+            .clone()
+            .filter(|s| s.account().id == entry.account_id)
+            .or_else(|| entry.session.clone())
+    }
+
+    fn start(&mut self, id: TaskId) {
+        let Some(entry) = self.tasks.get(&id) else { return };
+        let Some(session) = self.session_for(entry) else {
+            let error = "Open the account this download belongs to, then resume it".to_owned();
+            self.set_state(id, TaskState::Failed, Some(error));
+            return;
+        };
+        let sink = self.sink.clone();
+        let tx = self.tx.clone();
+        let journal = self.journal.clone();
+        let queue = &mut self.lanes[lane(entry.info.kind)];
+        let limiter = queue.limiter.clone();
+        queue.running += 1;
+        let entry = self.tasks.get_mut(&id).expect("checked above");
+        let token = CancellationToken::new();
+        entry.worker = Some(token.clone());
+        entry.samples.clear();
+        let key = entry.info.key.clone();
+        let warn: Box<dyn Fn(String) + Send + Sync> = Box::new(move |message| {
+            sink(Event::Log {
+                level: LogLevel::Warn,
+                message: format!("{key}: {message}"),
+            })
+        });
+        match &entry.download {
+            None => {
+                entry.progress.store(0, Ordering::Relaxed);
+                let upload = Upload {
+                    session,
+                    task: entry.info.clone(),
+                    progress: entry.progress.clone(),
+                    limiter,
+                    cancel: token,
+                    warn,
+                };
+                tokio::spawn(async move {
+                    let result = upload.run().await;
+                    let _ = tx.send(Msg::Finished { id, result });
+                });
+            }
+            Some(state) => {
+                let done = state.lock().expect("download state poisoned").done_bytes();
+                entry.progress.store(done, Ordering::Relaxed);
+                let download = Download {
+                    session,
+                    task: entry.info.clone(),
+                    progress: entry.progress.clone(),
+                    limiter,
+                    cancel: token,
+                    warn,
+                    state: state.clone(),
+                    journal,
+                };
+                tokio::spawn(async move {
+                    let result = download.run().await;
+                    let _ = tx.send(Msg::Finished { id, result });
+                });
+            }
+        }
+        self.set_state(id, TaskState::Running, None);
+    }
+
     fn finished(&mut self, id: TaskId, result: Result<(), Failure>) {
-        self.running -= 1;
         let Some(entry) = self.tasks.get_mut(&id) else { return };
+        self.lanes[lane(entry.info.kind)].running -= 1;
         entry.worker = None;
-        let (state, key, size) = (entry.state, entry.info.key.clone(), entry.info.size);
+        let (state, kind) = (entry.state, entry.info.kind);
+        // A download's size is the one HeadObject reported.
+        let size = entry
+            .download
+            .as_ref()
+            .map_or(entry.info.size, |d| d.lock().expect("download state poisoned").size);
+        let key = entry.info.key.clone();
+        let path = entry.info.local_path.display().to_string();
         match (state, result) {
             (TaskState::Running, Ok(())) => {
                 entry.progress.store(size, Ordering::Relaxed);
@@ -278,16 +542,35 @@ impl Manager {
                     speed: 0.0,
                 });
                 self.set_state(id, TaskState::Completed, None);
-                self.log(LogLevel::Info, format!("Uploaded {key}"));
+                match kind {
+                    TaskKind::Upload => self.log(LogLevel::Info, format!("Uploaded {key}")),
+                    TaskKind::Download => {
+                        self.log(LogLevel::Info, format!("Downloaded {key} to {path}"));
+                        if let Some(j) = &self.journal {
+                            j.delete(vec![id]);
+                        }
+                    }
+                }
             }
             (TaskState::Running, Err(Failure::Error(e))) => {
-                self.log(LogLevel::Error, format!("Upload of {key} failed: {e}"));
+                let verb = if kind == TaskKind::Upload { "Upload" } else { "Download" };
+                self.log(LogLevel::Error, format!("{verb} of {key} failed: {e}"));
                 self.set_state(id, TaskState::Failed, Some(e));
             }
-            (TaskState::Running, Err(Failure::Cancelled)) => self.set_state(id, TaskState::Cancelled, None),
+            (TaskState::Running, Err(Failure::Skipped(why))) => {
+                self.log(LogLevel::Warn, format!("Skipped {key}: {why}"));
+                self.set_state(id, TaskState::Cancelled, Some(format!("Skipped: {why}")));
+                self.discard(id);
+            }
+            (TaskState::Running, Err(Failure::Cancelled)) => {
+                self.set_state(id, TaskState::Cancelled, None);
+                self.discard(id);
+            }
             // Resumed while the paused worker was still aborting: queue it now.
-            (TaskState::Queued, _) => self.queue.push_back(id),
-            // Paused or cancelled by the user: keep that state.
+            (TaskState::Queued, _) => self.lanes[lane(kind)].queue.push_back(id),
+            // Cancelled while running: the worker has stopped writing, drop its data.
+            (TaskState::Cancelled, _) => self.discard(id),
+            // Paused by the user: keep that state and the partial data.
             _ => {}
         }
     }

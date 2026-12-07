@@ -88,7 +88,7 @@ enum Command {
     WebUrls { bucket: String, keys: Vec<String> },
     Presign { bucket: String, key: String, expiry: Duration },
     EnqueueUploads { bucket: String, prefix: String, local_paths: Vec<PathBuf> },
-    EnqueueDownloads { bucket: String, keys_or_prefixes: Vec<String>, target_dir: PathBuf },
+    EnqueueDownloads { bucket: String, root: String, files: Vec<(String, u64)>, prefixes: Vec<String>, target_dir: PathBuf },
     TaskCtl { task_id: TaskId, action: TaskAction },      // Pause | Resume | Cancel | Retry
     TaskCtlAll { action: TaskAllAction },                 // StartAll | StopAll | CancelAll | ClearCompleted
     ResolveConflict { batch_id: u64, choice: ConflictChoice, apply_all: bool },
@@ -202,7 +202,7 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 
 ### Queue
 
-- A `TransferManager` tokio task owns all task state. Two FIFO queues (upload, download), each gated by a `Semaphore` sized `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4).
+- A `TransferManager` tokio task owns all task state. Two lanes (upload, download), each a FIFO queue with its own running count capped at `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4) and its own bandwidth limiter.
 - Per-file inner `Semaphore` sized `upload.parts_per_file` / `download.ranges_per_file`.
 - Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1).
 - Bandwidth: one token-bucket limiter per direction (`transfer::RateLimiter`, no burst) when `network.*_limit_kibps > 0`, shared by all transfers; request bodies wait on it per 64 KiB frame.
@@ -238,30 +238,41 @@ stateDiagram-v2
 
 ### Download (FIL-3, TRF-4, TRF-5, TRF-6, TRF-9)
 
-1. `HeadObject` → size + ETag.
-2. Temp file `<target>.s3ops-part`, pre-allocated with `File::set_len(size)`.
-3. size ≥ `download.multithread_threshold_mib` → chunks of `download.chunk_size_mib`; otherwise a single chunk.
-4. Each chunk: `GetObject` with `range = bytes=a-b` and `if_match = etag`; body written with `platform::write_at` (§10a) inside `spawn_blocking`; throttled by the download limiter.
-5. Chunk completion recorded in the journal.
-6. All chunks done → fsync, rename temp → target. If the target exists and the user chose Overwrite, delete then rename.
-7. `412 PreconditionFailed` or a size mismatch on resume → ETag/size changed → discard partial file and chunk rows, restart from zero, log a warning.
+0. Local path = `target_dir` + the key relative to the listed folder (`root`). Every key segment is made safe identically on all OSes (NFR-7): `<>:"\|?*` and control characters → `_`, trailing dots/spaces → `_` (so `.`/`..` can never escape `target_dir`), empty segments → `_`, Windows device names (`CON`, `COM1`, …) get a `_` prefix. Folder markers (keys ending in `/`) are skipped. A second task for a local path that an unfinished task already targets is skipped with a warning.
+1. Target already exists → the task ends Cancelled with "Skipped: … already exists" and a warning (TRF-9 interim until the M5 conflict prompt; the local file is never touched).
+2. `HeadObject` → size + ETag.
+3. Temp file `<target>.s3ops-part`, pre-allocated with `File::set_len(size)`. It is kept only when the journaled ETag, size and the part file length all still match; otherwise the download starts from zero with a warning.
+4. size ≥ `download.multithread_threshold_mib` → chunks of `download.chunk_size_mib`; otherwise a single chunk. The chunk size is journaled, so a resumed download keeps its chunk layout after a settings change.
+5. Each missing chunk (≤ `download.ranges_per_file` at once): `GetObject` with `range = bytes=a-b` and `if_match = etag`; the body is streamed, throttled per frame by the download limiter and written with `platform::write_at` (§10a) inside `spawn_blocking` in pieces of ≤ 1 MiB, so buffered data stays ≤ concurrent files × ranges × 1 MiB (NFR-3). A failed attempt's bytes are subtracted from progress and the whole chunk is retried (TRF-7).
+6. Chunk written → `sync_data`, then recorded as done in the journal, so a journaled chunk is always on disk.
+7. All chunks done → rename temp → target (skipped as in step 1 if the target appeared meanwhile).
+8. `412 PreconditionFailed` / `416` during a run → ETag/size changed → discard chunk rows, restart from zero (at most 3 times per run), log a warning.
+- Pause keeps the part file and finished chunks. Cancel discards both (part file deleted, chunk rows cleared), so Retry starts from zero.
+- Folder downloads list `ListObjectsV2` without delimiter one page at a time and enqueue each page's objects as it arrives.
 
 ### Journal
 
-`transfers.db` in `ProjectDirs::data_dir()`, WAL mode:
+`transfers.db` in `ProjectDirs::data_dir()` (`AppPaths::journal_file`), WAL mode. Only downloads are journaled (upload resume is out of scope, TRF-10).
 
 ```sql
 CREATE TABLE tasks (
-  id TEXT PRIMARY KEY, kind TEXT, account_id TEXT, bucket TEXT, key TEXT,
-  local_path TEXT, size INTEGER, etag TEXT, state TEXT, error TEXT, created_at INTEGER
+  id INTEGER PRIMARY KEY,            -- = TaskId; new ids continue after MAX(id)
+  kind TEXT, account_id TEXT, bucket TEXT, key TEXT,
+  local_path TEXT,                   -- UTF-8; non-UTF-8 targets are rejected at enqueue
+  size INTEGER, etag TEXT,
+  chunk_size INTEGER,                -- NULL / 0 = not started
+  state TEXT, error TEXT, created_at INTEGER
 );
 CREATE TABLE chunks (
-  task_id TEXT, idx INTEGER, done INTEGER,
+  task_id INTEGER, idx INTEGER,      -- a row = chunk idx is on disk
   PRIMARY KEY (task_id, idx)
 );
 ```
 
-Chunk rows are updated in batched transactions every 1 s or on pause. At startup, Running/Queued tasks load as Paused; Completed tasks from earlier sessions are not shown.
+- Writes run on a dedicated `s3ops-journal` thread fed by a channel, so neither the GUI nor the tokio workers wait on SQLite. Task rows are written immediately; chunk rows are committed in batches every 1 s. Dropping `CoreHandle` stops the runtime, then joins the writer, which commits what it still holds.
+- Completed downloads are deleted from the journal; Cancelled rows stay until Clear completed or the next start.
+- At startup Completed/Cancelled rows are dropped, Queued/Running/Paused tasks load as Paused, Failed stays Failed, with their finished chunks shown as progress.
+- A task keeps the `account_id` it was queued under. It runs with the active session when that is its account (so edited keys apply), else with the session it was queued with; a restored task whose account is not active fails with "Open the account this download belongs to, then resume it".
 
 ### Retry & progress (TRF-7, TRF-8)
 
