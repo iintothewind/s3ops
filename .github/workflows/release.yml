@@ -1,5 +1,5 @@
-# Release packages per OS (NFR-4). A pushed `v*` tag builds every package and creates a draft
-# GitHub Release; a manual run only builds the packages as workflow artifacts.
+# Release packages per OS (NFR-4). Runs only when a `v*` tag is pushed (`git tag v0.1.0 &&
+# git push origin v0.1.0`): builds every package and creates a draft GitHub Release.
 #
 #   Windows  s3ops-<ver>-windows-x86_64.zip   s3ops.exe (static CRT, embedded icon)
 #   Linux    s3ops-<ver>-linux-x86_64.tar.gz  s3ops, s3ops.desktop, s3ops.png, install.sh
@@ -9,7 +9,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -88,7 +87,6 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: package
     runs-on: ubuntu-latest
     steps:
