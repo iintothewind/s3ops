@@ -170,8 +170,10 @@ fn live_upload_multipart_cancel_and_cleanup() {
                     Some(Event::TaskAdded(info)) => {
                         let name = info.key.rsplit('/').next().unwrap();
                         let name = match info.kind {
-                            TaskKind::Upload => name.to_owned(),
+                            // Copy/Move never run in this test; kept exhaustive on purpose.
+                            TaskKind::Upload | TaskKind::Copy | TaskKind::Move => name.to_owned(),
                             TaskKind::Download => format!("dl:{name}"),
+                            TaskKind::Delete => continue,
                         };
                         self.ids.insert(name, info.id);
                     }
@@ -292,6 +294,193 @@ fn live_upload_multipart_cancel_and_cleanup() {
                 .send()
                 .await;
         }
+        let listed = sdk
+            .list_objects_v2()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .send()
+            .await
+            .unwrap();
+        for o in listed.contents() {
+            sdk.delete_object()
+                .bucket(&bucket)
+                .key(o.key().unwrap())
+                .send()
+                .await
+                .unwrap();
+        }
+        let left = sdk
+            .list_objects_v2()
+            .bucket(&bucket)
+            .prefix(&prefix)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(left.key_count(), Some(0), "cleanup left objects under {prefix}");
+    });
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Server-side copy, move and folder delete under `s3ops-test/<uuid>/`; the delete phase is also
+/// the cleanup, with an SDK fallback for failed runs.
+#[test]
+#[ignore = "needs AWS credentials in S3OPS_TEST_*; writes and deletes under s3ops-test/"]
+fn live_copy_move_and_delete() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region};
+    use s3ops_core::config::SecretRef;
+    use s3ops_core::events::{Command, Event};
+    use s3ops_core::secrets::seal;
+    use s3ops_core::service::CoreHandle;
+    use s3ops_core::transfer::TaskState;
+
+    let bucket = env("S3OPS_TEST_BUCKET");
+    let prefix = format!("s3ops-test/{}/", uuid::Uuid::new_v4());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sdk = aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(env("S3OPS_TEST_REGION")))
+            .credentials_provider(SdkCredentials::new(
+                env("S3OPS_TEST_ACCESS_KEY"),
+                env("S3OPS_TEST_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .build(),
+    );
+
+    let body = b"s3ops copy/move test".to_vec();
+    for key in [format!("{prefix}src/a.txt"), format!("{prefix}src/sub/b.txt")] {
+        rt.block_on(
+            sdk.put_object()
+                .bucket(&bucket)
+                .key(key)
+                .body(body.clone().into())
+                .send(),
+        )
+        .unwrap();
+    }
+
+    let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
+    let mut account = Account::new("live", AccountKind::AmazonS3);
+    let creds = Credentials::new(env("S3OPS_TEST_ACCESS_KEY"), env("S3OPS_TEST_SECRET_KEY"));
+    account.secret = SecretRef::Master(seal("pw", &creds).unwrap());
+    let account_id = account.id;
+    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("transfers.db")).unwrap();
+    core.send(Command::SetAccount {
+        account,
+        settings: Settings::default(),
+    });
+    core.send(Command::Unlock {
+        account_id,
+        password: "pw".into(),
+    });
+
+    /// Collects task states until `expect` tasks are all completed.
+    #[derive(Default)]
+    struct Seen {
+        states: HashMap<u64, TaskState>,
+    }
+    impl Seen {
+        fn pump(&mut self, core: &CoreHandle, expect: usize) {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while self.states.len() < expect || !self.states.values().all(|s| matches!(s, TaskState::Completed)) {
+                assert!(Instant::now() < deadline, "timed out: {:?}", self.states);
+                match core.try_recv() {
+                    Some(Event::TaskAdded(info)) => {
+                        self.states.insert(info.id, TaskState::Queued);
+                    }
+                    Some(Event::TaskState { id, state, error }) => {
+                        assert_ne!(state, TaskState::Failed, "task failed: {error:?}");
+                        self.states.insert(id, state);
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Copy: one file plus the folder below it; both land under `dst/`, sources remain.
+        core.send(Command::EnqueueCopies {
+            bucket: bucket.clone(),
+            root: format!("{prefix}src/"),
+            dest_prefix: format!("{prefix}dst/"),
+            files: vec![(format!("{prefix}src/a.txt"), body.len() as u64)],
+            prefixes: vec![format!("{prefix}src/sub/")],
+            as_move: false,
+        });
+        let mut seen = Seen::default();
+        seen.pump(&core, 2);
+        for key in [format!("{prefix}dst/a.txt"), format!("{prefix}dst/sub/b.txt")] {
+            let got = rt.block_on(sdk.get_object().bucket(&bucket).key(key.clone()).send());
+            assert!(got.is_ok(), "copy missing {key}: {got:?}");
+            let bytes = rt.block_on(async { got.unwrap().body.collect().await.unwrap().into_bytes() });
+            assert_eq!(&bytes[..], &body[..]);
+        }
+        assert!(
+            rt.block_on(
+                sdk.head_object()
+                    .bucket(&bucket)
+                    .key(format!("{prefix}src/a.txt"))
+                    .send()
+            )
+            .is_ok()
+        );
+
+        // Move: `a.txt` to `moved/`; its source disappears with the copy.
+        core.send(Command::EnqueueCopies {
+            bucket: bucket.clone(),
+            root: format!("{prefix}src/"),
+            dest_prefix: format!("{prefix}moved/"),
+            files: vec![(format!("{prefix}src/a.txt"), body.len() as u64)],
+            prefixes: Vec::new(),
+            as_move: true,
+        });
+        let mut seen = Seen::default();
+        seen.pump(&core, 1);
+        assert!(
+            rt.block_on(
+                sdk.head_object()
+                    .bucket(&bucket)
+                    .key(format!("{prefix}moved/a.txt"))
+                    .send()
+            )
+            .is_ok()
+        );
+        assert!(
+            rt.block_on(
+                sdk.head_object()
+                    .bucket(&bucket)
+                    .key(format!("{prefix}src/a.txt"))
+                    .send()
+            )
+            .is_err(),
+            "move left the source behind"
+        );
+
+        // Delete: one folder key wipes everything below it — this is also the cleanup.
+        core.send(Command::EnqueueDeletes {
+            bucket: bucket.clone(),
+            keys: vec![prefix.clone()],
+        });
+        let mut seen = Seen::default();
+        seen.pump(&core, 1);
+    }));
+
+    // SDK fallback for a failed run; then nothing may remain under the prefix.
+    rt.block_on(async {
         let listed = sdk
             .list_objects_v2()
             .bucket(&bucket)

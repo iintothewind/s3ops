@@ -9,17 +9,17 @@ use s3ops_core::redact::SecretString;
 use s3ops_core::s3::{BucketInfo, ObjectHead, UrlInfo, parent_prefix, parse_location};
 use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
 use s3ops_core::service::CoreHandle;
-use s3ops_core::transfer::{LogLevel, TaskKind, TaskState};
+use s3ops_core::transfer::{LogLevel, TaskInfo, TaskKind, TaskState, copy_blocker};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::bookmarks::{BookmarksAction, BookmarksDialog};
 use crate::dialogs::{
-    BucketPropsDialog, ConfirmDelete, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock, UnlockAction,
-    WebUrlRow, WebUrlsAction, WebUrlsDialog, url_access_label,
+    BucketPropsDialog, ConfirmDelete, DeletePrompt, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock,
+    UnlockAction, WebUrlRow, WebUrlsAction, WebUrlsDialog, url_access_label,
 };
-use crate::file_table::{FileTable, RowKind};
+use crate::file_table::{FileTable, RowKind, TableEvent};
 use crate::listing::PagedListing;
 use crate::options::{ConflictDialog, OptionsAction, OptionsDialog};
 use crate::tasks::Tasks;
@@ -62,6 +62,7 @@ struct Dialogs {
     options: Option<OptionsDialog>,
     conflict: Option<ConflictDialog>,
     bookmarks: Option<BookmarksDialog>,
+    delete_prompt: Option<DeletePrompt>,
 }
 
 impl Dialogs {
@@ -75,6 +76,7 @@ impl Dialogs {
             || self.options.is_some()
             || self.conflict.is_some()
             || self.bookmarks.is_some()
+            || self.delete_prompt.is_some()
     }
 }
 
@@ -96,6 +98,44 @@ struct SearchResults {
     running: bool,
     limit_reached: bool,
     error: Option<String>,
+}
+
+/// Copy/cut selection waiting to be pasted: `files`/`folders` are keys below `root`, all inside
+/// one bucket. Filled by Copy or Cut; consumed per paste (a cut is cleared once queued).
+#[derive(Clone)]
+struct Clipboard {
+    bucket: String,
+    root: String,
+    files: Vec<(String, u64)>,
+    folders: Vec<String>,
+    /// `true` = cut: pasting moves instead of copies.
+    cut: bool,
+}
+
+/// Actions of the file table's right-click context menu.
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAction {
+    Paste,
+    Copy,
+    Cut,
+    Delete,
+}
+
+/// True when a completed Copy/Move/Delete task changes what `{bucket}/{prefix}` shows: any of
+/// its keys (source or destination) is inside — or above — the listed prefix. Folder keys end in
+/// `/`, so sibling folders like `p/a/` and `p/ab/` never match each other.
+fn affects_listing(bucket: &str, prefix: &str, info: &TaskInfo) -> bool {
+    if info.bucket != bucket {
+        return false;
+    }
+    let mut keys = vec![info.key.as_str()];
+    if let Some(dest) = &info.dest {
+        keys.push(&dest.key);
+    }
+    // Either direction counts: deleting `p/a/` empties the listed `p/a/x/`, and moving a file
+    // out of the listing removes it here.
+    keys.into_iter()
+        .any(|key| key.starts_with(prefix) || prefix.starts_with(key))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,8 +186,11 @@ pub struct App {
     dock: Dock,
     tasks: Tasks,
     log: VecDeque<LogLine>,
-    /// An upload into the listed folder finished; refresh once the upload queue drains.
-    refresh_after_uploads: bool,
+    /// A write task touched the listed folder; refresh once all writes have drained.
+    refresh_after_writes: bool,
+    clipboard: Option<Clipboard>,
+    /// Pointer position of the open context menu, or `None` when closed.
+    context_at: Option<egui::Pos2>,
     message: Option<String>,
 }
 
@@ -187,7 +230,9 @@ impl App {
             },
             tasks: Tasks::default(),
             log: VecDeque::new(),
-            refresh_after_uploads: false,
+            refresh_after_writes: false,
+            clipboard: None,
+            context_at: None,
             message,
         };
         if let Some(id) = app.config.last_account().map(|a| a.id) {
@@ -396,6 +441,7 @@ impl App {
     }
 
     fn navigate(&mut self, bucket: String, prefix: String) {
+        self.context_at = None;
         self.cancel_listing();
         self.end_search();
         self.path_text = format!("{bucket}/{prefix}");
@@ -648,6 +694,165 @@ impl App {
         self.dock.tab = DockTab::Tasks;
     }
 
+    /// Fills the clipboard with the selection; `cut` makes pasting a move (DEL/CUT).
+    fn copy_selection(&mut self, cut: bool) {
+        let Some(l) = &self.listing else { return };
+        let (files, folders) = self.table.selected_items();
+        if files.is_empty() && folders.is_empty() {
+            self.message = Some(if cut {
+                "Select files or folders to cut.".into()
+            } else {
+                "Select files or folders to copy.".into()
+            });
+            return;
+        }
+        self.clipboard = Some(Clipboard {
+            bucket: l.bucket.clone(),
+            root: l.prefix.clone(),
+            files,
+            folders,
+            cut,
+        });
+        self.context_at = None;
+    }
+
+    /// Queues a copy — or a move when the clipboard was filled by Cut — of everything on it into
+    /// the listed folder. Refused with a status message across buckets or onto the source itself.
+    fn paste(&mut self) {
+        let Some(clip) = self.clipboard.clone() else { return };
+        self.context_at = None;
+        let Some(l) = &self.listing else { return };
+        if clip.bucket != l.bucket {
+            self.message = Some("Copy and move stay within one bucket.".into());
+            return;
+        }
+        if let Some(why) = copy_blocker(&clip.bucket, &clip.root, &clip.folders, &l.bucket, &l.prefix) {
+            self.message = Some(format!("Cannot paste here — {why}."));
+            return;
+        }
+        if clip.files.is_empty() && clip.folders.is_empty() {
+            return;
+        }
+        let as_move = clip.cut;
+        self.core.send(Command::EnqueueCopies {
+            bucket: l.bucket.clone(),
+            root: clip.root,
+            dest_prefix: l.prefix.clone(),
+            files: clip.files,
+            prefixes: clip.folders,
+            as_move,
+        });
+        // A move has a single destination; once queued the sources are on their way out.
+        if as_move {
+            self.clipboard = None;
+        }
+        self.dock.tab = DockTab::Tasks;
+    }
+
+    /// Asks before queueing deletions of the selection (DEL-1); folder keys delete whole folders.
+    fn ask_delete(&mut self) {
+        let Some(l) = &self.listing else { return };
+        let (files, folders) = self.table.selected_items();
+        if files.is_empty() && folders.is_empty() {
+            self.message = Some("Select files or folders to delete.".into());
+            return;
+        }
+        // Display name of a key: the last segment, folder keys keeping their trailing `/`.
+        let name_of = |key: &str| {
+            let trimmed = key.trim_end_matches('/');
+            format!(
+                "{}{}",
+                trimmed.rsplit('/').next().unwrap_or(trimmed),
+                if key.ends_with('/') { "/" } else { "" }
+            )
+        };
+        let mut keys = Vec::with_capacity(files.len() + folders.len());
+        let mut names = Vec::with_capacity(keys.capacity());
+        for (key, _) in &files {
+            keys.push(key.clone());
+            names.push(name_of(key));
+        }
+        for prefix in &folders {
+            keys.push(prefix.clone());
+            names.push(name_of(prefix));
+        }
+        self.dialogs.delete_prompt = Some(DeletePrompt {
+            bucket: l.bucket.clone(),
+            keys,
+            names,
+        });
+        self.context_at = None;
+    }
+
+    /// Right-click menu over the file table (DEL/CUT/PASTE), open at `context_at`.
+    fn context_menu(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.context_at else { return };
+        let has_sel = self.table.has_selection();
+        let listing_bucket = self.listing.as_ref().map(|l| l.bucket.clone());
+        let paste_enabled = match (&self.clipboard, &listing_bucket) {
+            (Some(c), Some(b)) => c.bucket == *b,
+            _ => false,
+        };
+        let paste_tip = match &self.clipboard {
+            None => "Nothing copied yet.".to_owned(),
+            Some(_) if paste_enabled => ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::V)),
+            Some(_) => "Copy and move stay within one bucket.".to_owned(),
+        };
+        let mut action = None;
+        egui::Area::new(egui::Id::unique("file_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if ui
+                        .add_enabled(paste_enabled, egui::Button::new("Paste"))
+                        .on_hover_text(paste_tip)
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Paste);
+                    }
+                    ui.separator();
+                    let copy_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::C));
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Copy"))
+                        .on_hover_text(copy_tip)
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Copy);
+                    }
+                    let cut_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::X));
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Cut"))
+                        .on_hover_text(cut_tip)
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Cut);
+                    }
+                    let delete_tip = ctx.format_shortcut(&shortcut(Modifiers::NONE, Key::Delete));
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Delete…"))
+                        .on_hover_text(delete_tip)
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Delete);
+                    }
+                });
+            });
+        match action {
+            // These clear `context_at` themselves.
+            Some(MenuAction::Paste) => self.paste(),
+            Some(MenuAction::Copy) => self.copy_selection(false),
+            Some(MenuAction::Cut) => self.copy_selection(true),
+            Some(MenuAction::Delete) => self.ask_delete(),
+            None => {}
+        }
+        let dismissed =
+            action.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.primary_clicked());
+        if dismissed {
+            self.context_at = None;
+        }
+    }
+
     fn open(&mut self, row: RowKind) {
         let Some(bucket) = self.listing.as_ref().map(|l| l.bucket.clone()) else {
             return;
@@ -772,10 +977,10 @@ impl App {
                     let listed = self.listing.as_ref().map(|l| (l.bucket.clone(), l.prefix.clone()));
                     if let Some(row) = self.tasks.state(id, state, error)
                         && state == TaskState::Completed
-                        && row.info.kind == TaskKind::Upload
-                        && listed.is_some_and(|(b, p)| row.info.bucket == b && row.info.key.starts_with(&p))
+                        && row.info.kind != TaskKind::Download
+                        && listed.is_some_and(|(b, p)| affects_listing(&b, &p, &row.info))
                     {
-                        self.refresh_after_uploads = true;
+                        self.refresh_after_writes = true;
                     }
                 }
                 Event::TasksRemoved(ids) => self.tasks.removed(&ids),
@@ -855,6 +1060,18 @@ impl App {
         }
         if consume(shortcut(Modifiers::NONE, Key::Backspace)) {
             self.go_up();
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::C)) {
+            self.copy_selection(false);
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::X)) {
+            self.copy_selection(true);
+        }
+        if consume(shortcut(Modifiers::COMMAND, Key::V)) {
+            self.paste();
+        }
+        if consume(shortcut(Modifiers::NONE, Key::Delete)) {
+            self.ask_delete();
         }
     }
 
@@ -1217,8 +1434,10 @@ impl App {
                 ui.centered_and_justified(|ui| ui.label("Select a bucket."));
                 return;
             }
-            if let Some(row) = self.table.ui(ui) {
-                self.open(row);
+            match self.table.ui(ui) {
+                Some(TableEvent::Open(row)) => self.open(row),
+                Some(TableEvent::Context(pos)) => self.context_at = Some(pos),
+                None => {}
             }
         });
     }
@@ -1529,6 +1748,21 @@ impl App {
                 apply_all,
             });
         }
+        if let Some(prompt) = self.dialogs.delete_prompt.clone() {
+            match prompt.ui(ctx) {
+                Some(true) => {
+                    self.dialogs.delete_prompt = None;
+                    self.dock.tab = DockTab::Tasks;
+                    self.core.send(Command::EnqueueDeletes {
+                        bucket: prompt.bucket,
+                        keys: prompt.keys,
+                    });
+                }
+                Some(false) => self.dialogs.delete_prompt = None,
+                // No button clicked yet: keep the prompt open.
+                None => {}
+            }
+        }
         if let Some(urls) = self.dialogs.web_urls.as_mut() {
             match urls.ui(ctx) {
                 Some(WebUrlsAction::Presign { index, key, expires_s }) => {
@@ -1578,9 +1812,10 @@ impl eframe::App for App {
 
         self.sync_dock();
         self.dialogs(&ctx);
+        self.context_menu(&ctx);
         self.file_drops(&ctx);
-        if self.refresh_after_uploads && !self.tasks.uploads_pending() {
-            self.refresh_after_uploads = false;
+        if self.refresh_after_writes && !self.tasks.writes_pending() {
+            self.refresh_after_writes = false;
             if self.search.results.is_none() {
                 self.refresh_listing();
             }

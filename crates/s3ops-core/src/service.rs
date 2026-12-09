@@ -16,7 +16,8 @@ use crate::events::{Command, Event, ReqId};
 use crate::s3::{Matcher, S3Session};
 use crate::secrets::{Credentials, load_credentials};
 use crate::transfer::{
-    DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, download_target, upload_entries,
+    CopyEntry, DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, copy_blocker, copy_target,
+    download_target, upload_entries,
 };
 use crate::{CoreError, Result, logging};
 
@@ -387,6 +388,87 @@ impl Dispatcher {
                         }
                     }
                 });
+            }
+            Command::EnqueueCopies {
+                bucket,
+                root,
+                dest_prefix,
+                files,
+                prefixes,
+                as_move,
+            } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Error,
+                        message: "Cannot copy: no active account".into(),
+                    });
+                    return;
+                };
+                if let Some(why) = copy_blocker(&bucket, &root, &prefixes, &bucket, &dest_prefix) {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Warn,
+                        message: format!("Paste refused: {why}"),
+                    });
+                    return;
+                }
+                let (transfers, emitter) = (self.transfers.clone(), self.emitter.clone());
+                tokio::spawn(async move {
+                    let entry = |key: &str, size: u64| CopyEntry {
+                        key: key.to_owned(),
+                        dest_key: copy_target(&dest_prefix, &root, key),
+                        size,
+                    };
+                    let send = |entries: Vec<CopyEntry>| {
+                        if !entries.is_empty() {
+                            transfers.send(Msg::EnqueueCopies {
+                                session: session.clone(),
+                                bucket: bucket.clone(),
+                                entries,
+                                as_move,
+                            });
+                        }
+                    };
+                    send(files.iter().map(|(key, size)| entry(key, *size)).collect());
+                    // Folders are expanded one listing page at a time so a huge folder starts
+                    // copying before it is fully listed (as with downloads).
+                    for prefix in prefixes {
+                        let mut found = 0;
+                        let listed = session
+                            .list_flat(&bucket, &prefix, |objects, _| {
+                                let entries: Vec<CopyEntry> = objects
+                                    .iter()
+                                    .filter_map(|o| o.key().map(|k| entry(k, o.size().unwrap_or(0).max(0) as u64)))
+                                    .collect();
+                                found += entries.len();
+                                send(entries);
+                                true
+                            })
+                            .await;
+                        match listed {
+                            Err(e) => emitter.emit(Event::Log {
+                                level: LogLevel::Error,
+                                message: format!("Cannot list {prefix} for copying: {e}"),
+                            }),
+                            Ok(()) if found == 0 => emitter.emit(Event::Log {
+                                level: LogLevel::Warn,
+                                message: format!("Nothing to copy in {prefix}"),
+                            }),
+                            Ok(()) => {}
+                        }
+                    }
+                });
+            }
+            Command::EnqueueDeletes { bucket, keys } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Error,
+                        message: "Cannot delete: no active account".into(),
+                    });
+                    return;
+                };
+                if !keys.is_empty() {
+                    self.transfers.send(Msg::EnqueueDeletes { session, bucket, keys });
+                }
             }
             Command::ResolveConflict {
                 prompt_id,

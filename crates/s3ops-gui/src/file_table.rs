@@ -88,6 +88,16 @@ const COLUMNS: [(SortColumn, &str); 5] = [
     (SortColumn::Class, "Storage Class"),
 ];
 
+/// What a table interaction asks the app to do (`ui` returns at most one per frame).
+#[derive(Clone)]
+pub enum TableEvent {
+    /// Double click: open the row (folder navigation, `..`).
+    Open(RowKind),
+    /// Right click on a row; the selection was adjusted to include it first. Carries the
+    /// pointer position for the context menu.
+    Context(egui::Pos2),
+}
+
 #[derive(Default)]
 pub struct FileTable {
     rows: Vec<Row>,
@@ -281,8 +291,8 @@ impl FileTable {
         self.visible.iter().position(|&i| i == index).unwrap_or(0)
     }
 
-    /// Draws the table; returns the row to open (double click).
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<RowKind> {
+    /// Draws the table; returns what to do about a double click or a right click.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<TableEvent> {
         // Selectable text would swallow the row's clicks and double clicks.
         ui.style_mut().interaction.selectable_labels = false;
         let modifiers = ui.input(|i| i.modifiers);
@@ -290,6 +300,7 @@ impl FileTable {
         let mut sort_clicked = None;
         let mut clicked = None;
         let mut opened = None;
+        let mut right_clicked = None;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -346,6 +357,8 @@ impl FileTable {
                         opened = Some(r.kind.clone());
                     } else if response.clicked() {
                         clicked = Some(index);
+                    } else if response.secondary_clicked() {
+                        right_clicked = Some((index, response.interact_pointer_pos()));
                     }
                 });
             });
@@ -363,7 +376,19 @@ impl FileTable {
         if let Some(index) = clicked {
             self.click(index, modifiers);
         }
-        opened
+        // A right click outside the current selection makes that row the only selection, so the
+        // context menu acts on what was pointed at.
+        if let Some((index, _)) = right_clicked
+            && !self.selected.contains(&index)
+        {
+            self.selected = BTreeSet::from([index]);
+            self.anchor = Some(index);
+        }
+        match (opened, right_clicked) {
+            (_, Some((_, Some(pos)))) => Some(TableEvent::Context(pos)),
+            (Some(row), _) => Some(TableEvent::Open(row)),
+            _ => None,
+        }
     }
 }
 

@@ -337,7 +337,10 @@ impl ConflictDialog {
             ui.set_width(560.0);
             let what = match self.kind {
                 TaskKind::Download => "The download target already exists:",
-                TaskKind::Upload => "An object with this key already exists:",
+                // Copy/Move overwrite without asking and Delete has no prompt; defensive default.
+                TaskKind::Upload | TaskKind::Copy | TaskKind::Move | TaskKind::Delete => {
+                    "An object with this key already exists:"
+                }
             };
             ui.heading("File exists");
             ui.label(what);

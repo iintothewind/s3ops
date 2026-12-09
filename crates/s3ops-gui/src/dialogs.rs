@@ -451,6 +451,50 @@ impl ConfirmDelete {
 
 // ---------------------------------------------------------------------------------------------
 
+/// Confirm deleting the selected files/folders (DEL-1): folders delete their whole content.
+#[derive(Clone)]
+pub struct DeletePrompt {
+    pub bucket: String,
+    /// Keys to delete; a folder key ending in `/` deletes everything below it.
+    pub keys: Vec<String>,
+    /// Display names aligned with `keys`, for the preview list.
+    pub names: Vec<String>,
+}
+
+impl DeletePrompt {
+    /// `Some(true)` = delete, `Some(false)` = keep.
+    pub fn ui(&self, ctx: &egui::Context) -> Option<bool> {
+        let mut answer = None;
+        Modal::new(Id::unique("delete_items")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Delete");
+            ui.label(format!(
+                "Permanently delete {} item(s) from {}?",
+                self.keys.len(),
+                self.bucket
+            ));
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                for (name, key) in self.names.iter().zip(&self.keys) {
+                    ui.label(format!("{name}  ({key})"));
+                }
+            });
+            ui.add_space(4.0);
+            ui.strong("This cannot be undone.");
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        answer
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 /// Bucket Properties (BKT-2).
 pub struct BucketPropsDialog {
     pub req_id: ReqId,

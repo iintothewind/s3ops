@@ -135,6 +135,44 @@ pub fn download_target(dir: &Path, root: &str, key: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// An object and the key it is copied/moved to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyEntry {
+    pub key: String,
+    pub dest_key: String,
+    pub size: u64,
+}
+
+/// `dest_prefix` + `key` relative to `root` (the listed folder the selection came from): with
+/// root `p/`, key `p/a/b.txt`, dest `q/` → `q/a/b.txt`. Keys outside `root` keep their full key.
+pub fn copy_target(dest_prefix: &str, root: &str, key: &str) -> String {
+    format!("{dest_prefix}{}", key.strip_prefix(root).unwrap_or(key))
+}
+
+/// Why pasting is refused, or `None`. Same bucket only:
+/// - `dest_prefix == root` → "the items are already in {dest_bucket}/{dest_prefix}"
+/// - `dest_prefix` starts with a selected folder `p` → "cannot paste folder {p} into itself"
+pub fn copy_blocker(
+    bucket: &str,
+    root: &str,
+    prefixes: &[String],
+    dest_bucket: &str,
+    dest_prefix: &str,
+) -> Option<String> {
+    if bucket != dest_bucket {
+        return None;
+    }
+    if dest_prefix == root {
+        return Some(format!("the items are already in {dest_bucket}/{dest_prefix}"));
+    }
+    for p in prefixes {
+        if dest_prefix.starts_with(p.as_str()) {
+            return Some(format!("cannot paste folder {} into itself", p));
+        }
+    }
+    None
+}
+
 const RESERVED: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -263,5 +301,23 @@ mod tests {
             keys,
             [("p/相册/a.txt", 1), ("p/相册/b/c d.jpg", 2), ("p/single.bin", 3)]
         );
+    }
+
+    #[test]
+    fn copy_targets_and_blockers() {
+        assert_eq!(copy_target("q/", "p/", "p/a/b.txt"), "q/a/b.txt");
+        // Folder markers map like files.
+        assert_eq!(copy_target("q/", "p/", "p/a/"), "q/a/");
+        // Keys outside the root keep their full key.
+        assert_eq!(copy_target("q/", "p/", "x/y"), "q/x/y");
+
+        let same = copy_blocker("b", "p/", &[], "b", "p/").unwrap();
+        assert!(same.contains("already in b/p/"), "{same}");
+        let into_itself = copy_blocker("b", "p/", &["p/a/".into()], "b", "p/a/x/").expect("refused");
+        assert!(into_itself.contains("into itself"), "{into_itself}");
+        // A different bucket is always fine, even onto the source.
+        assert_eq!(copy_blocker("b", "p/", &[], "other", "p/"), None);
+        // "p/ab/" is a sibling of "p/a/", not inside it.
+        assert_eq!(copy_blocker("b", "p/", &["p/a/".into()], "b", "p/ab/"), None);
     }
 }

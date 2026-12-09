@@ -2,6 +2,8 @@
 
 mod body;
 mod conflict;
+mod copy;
+mod delete;
 mod download;
 mod journal;
 mod manager;
@@ -18,8 +20,8 @@ pub use body::RateLimiter;
 pub(crate) use journal::Journal;
 pub(crate) use manager::{Manager, ManagerHandle, Msg, Restored};
 pub use plan::{
-    DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, download_target, numbered_name, part_size, parts,
-    upload_entries,
+    CopyEntry, DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, copy_blocker, copy_target, download_target,
+    numbered_name, part_size, parts, upload_entries,
 };
 pub use retry::{backoff_cap, retryable_response};
 
@@ -29,6 +31,12 @@ pub type TaskId = u64;
 pub enum TaskKind {
     Upload,
     Download,
+    /// Server-side copy into the destination of a [`CopyTarget`]; data never passes this machine.
+    Copy,
+    /// Like [`TaskKind::Copy`], but the source is deleted once the copy completed.
+    Move,
+    /// Deletes an object or everything below a folder prefix; progress counts objects, not bytes.
+    Delete,
 }
 
 /// `Paused` is shown as "Stopped" in the Tasks tab.
@@ -42,14 +50,25 @@ pub enum TaskState {
     Cancelled,
 }
 
+/// Destination of a Copy/Move task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyTarget {
+    pub bucket: String,
+    pub key: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskInfo {
     pub id: TaskId,
     pub kind: TaskKind,
+    /// Source object (Copy/Move) or the folder prefix being deleted (`key` ends in `/`).
     pub bucket: String,
     pub key: String,
     pub local_path: PathBuf,
+    /// For Delete tasks this is 0; progress counts objects instead.
     pub size: u64,
+    /// `Some` for Copy/Move tasks.
+    pub dest: Option<CopyTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

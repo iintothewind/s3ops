@@ -83,6 +83,23 @@ pub enum Command {
         prefixes: Vec<String>,
         target_dir: PathBuf,
     },
+    /// Queue server-side copies of `files` (`(key, size)`), expanding each folder in `prefixes`
+    /// by listing it. Dest keys mirror the selection under `dest_prefix`, relative to `root`.
+    /// Same bucket only; refused with a log entry when that is violated (see `copy_blocker`).
+    /// `as_move` deletes each source once its copy completed.
+    EnqueueCopies {
+        bucket: String,
+        root: String,
+        dest_prefix: String,
+        files: Vec<(String, u64)>,
+        prefixes: Vec<String>,
+        as_move: bool,
+    },
+    /// Queue deletions of the given keys; a key ending in `/` deletes everything below that folder.
+    EnqueueDeletes {
+        bucket: String,
+        keys: Vec<String>,
+    },
     /// Answer to `Event::ConflictPrompt` (TRF-9); `apply_all` answers the rest of its batch.
     ResolveConflict {
         prompt_id: u64,

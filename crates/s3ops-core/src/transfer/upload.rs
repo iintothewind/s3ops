@@ -131,52 +131,15 @@ impl Upload {
             () = self.cancel.cancelled() => Err(Failure::Cancelled),
             r = self.upload_parts(client, settings, &upload_id) => r,
         };
-        let completed = match result {
-            Ok(parts) => {
-                let complete = with_retry(
-                    net,
-                    || {
-                        client
-                            .complete_multipart_upload()
-                            .bucket(bucket)
-                            .key(key)
-                            .upload_id(&upload_id)
-                            .multipart_upload(
-                                CompletedMultipartUpload::builder()
-                                    .set_parts(Some(parts.clone()))
-                                    .build(),
-                            )
-                            .send()
-                    },
-                    || {},
-                );
-                tokio::select! {
-                    () = self.cancel.cancelled() => Err(Failure::Cancelled),
-                    r = complete => r.map(drop),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        if completed.is_err() {
-            // TRF-10: never leave a half-finished multipart upload (and its storage) behind.
-            let abort = with_retry(
-                net,
-                || {
-                    client
-                        .abort_multipart_upload()
-                        .bucket(bucket)
-                        .key(key)
-                        .upload_id(&upload_id)
-                        .send()
-                },
-                || {},
-            )
-            .await;
-            if let Err(e) = abort {
-                (self.warn)(format!("Could not abort multipart upload of {key}: {e}"));
-            }
+        MultipartUpload {
+            client,
+            net,
+            bucket,
+            key,
+            upload_id: &upload_id,
         }
-        completed
+        .finish(result, &self.cancel, &*self.warn)
+        .await
     }
 
     async fn upload_parts(
@@ -255,6 +218,73 @@ impl Attempts {
             .expect("attempt slot poisoned")
             .load(Ordering::Relaxed);
         self.progress.fetch_sub(sent, Ordering::Relaxed);
+    }
+}
+
+/// Server-side multipart state of one (re)started upload, shared with the copy/move worker.
+pub(super) struct MultipartUpload<'a> {
+    pub client: &'a Client,
+    pub net: &'a crate::config::NetworkSettings,
+    pub bucket: &'a str,
+    pub key: &'a str,
+    pub upload_id: &'a str,
+}
+
+impl MultipartUpload<'_> {
+    /// Completes with `parts`, or aborts (TRF-10) if the parts failed or `cancel` fired; returns
+    /// an error while a completion fails to be confirmed. Never leaves a half-finished upload
+    /// (and its storage) behind.
+    pub async fn finish(
+        &self,
+        parts: Result<Vec<CompletedPart>, Failure>,
+        cancel: &CancellationToken,
+        warn: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(), Failure> {
+        let completed = match parts {
+            Ok(parts) => {
+                let complete = with_retry(
+                    self.net,
+                    || {
+                        self.client
+                            .complete_multipart_upload()
+                            .bucket(self.bucket)
+                            .key(self.key)
+                            .upload_id(self.upload_id)
+                            .multipart_upload(
+                                CompletedMultipartUpload::builder()
+                                    .set_parts(Some(parts.clone()))
+                                    .build(),
+                            )
+                            .send()
+                    },
+                    || {},
+                );
+                tokio::select! {
+                    () = cancel.cancelled() => Err(Failure::Cancelled),
+                    r = complete => r.map(drop),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if completed.is_err() {
+            let abort = with_retry(
+                self.net,
+                || {
+                    self.client
+                        .abort_multipart_upload()
+                        .bucket(self.bucket)
+                        .key(self.key)
+                        .upload_id(self.upload_id)
+                        .send()
+                },
+                || {},
+            )
+            .await;
+            if let Err(e) = abort {
+                warn(format!("Could not abort multipart upload of {}: {e}", self.key));
+            }
+        }
+        completed
     }
 }
 

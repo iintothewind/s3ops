@@ -141,11 +141,11 @@ impl Tasks {
         }
     }
 
-    /// True while any upload is queued or running.
-    pub fn uploads_pending(&self) -> bool {
+    /// True while any upload, copy, move or delete is queued or running.
+    pub fn writes_pending(&self) -> bool {
         self.rows
             .values()
-            .any(|r| r.info.kind == TaskKind::Upload && matches!(r.state, TaskState::Queued | TaskState::Running))
+            .any(|r| r.info.kind != TaskKind::Download && matches!(r.state, TaskState::Queued | TaskState::Running))
     }
 
     /// Draws the tab; returns the commands for the clicked controls.
@@ -201,7 +201,8 @@ impl Tasks {
             .body(|body| {
                 body.rows(row_height, rows.len(), |mut row| {
                     let r = rows[row.index()];
-                    let fraction = if r.info.size == 0 {
+                    // Delete progress counts objects, not bytes: no meaningful fraction until done.
+                    let fraction = if r.info.kind == TaskKind::Delete || r.info.size == 0 {
                         f32::from(u8::from(r.state == TaskState::Completed))
                     } else {
                         (r.done as f64 / r.info.size as f64).min(1.0) as f32
@@ -209,13 +210,28 @@ impl Tasks {
                     let arrow = match r.info.kind {
                         TaskKind::Upload => "⬆",
                         TaskKind::Download => "⬇",
+                        TaskKind::Copy => "→",
+                        TaskKind::Move => "✂",
+                        TaskKind::Delete => "✕",
                     };
+                    let dest = r.info.dest.as_ref().map(|d| format!("{}/{}", d.bucket, d.key));
                     row.col(|ui| {
-                        ui.label(format!("{arrow} {}/{}", r.info.bucket, r.info.key))
-                            .on_hover_text(r.info.local_path.display().to_string());
+                        match &dest {
+                            Some(dest) => ui
+                                .label(format!("{arrow} {}/{} → {dest}", r.info.bucket, r.info.key))
+                                .on_hover_text(dest.clone()),
+                            None => ui
+                                .label(format!("{arrow} {}/{}", r.info.bucket, r.info.key))
+                                .on_hover_text(r.info.local_path.display().to_string()),
+                        };
                     });
                     row.col(|ui| {
-                        ui.label(human_size(r.info.size));
+                        // Folder deletes have no known byte total: show a dash, not "0 B".
+                        if r.info.kind == TaskKind::Delete && r.info.size == 0 {
+                            ui.label("—");
+                        } else {
+                            ui.label(human_size(r.info.size));
+                        }
                     });
                     row.col(|ui| {
                         ui.label(format!("{:.0}%", fraction * 100.0));
@@ -235,11 +251,20 @@ impl Tasks {
                     let running = r.state == TaskState::Running;
                     row.col(|ui| {
                         if running {
-                            ui.label(format!("{}/s", human_size(r.speed as u64)));
+                            match r.info.kind {
+                                // Delete counts objects: show a per-second object rate.
+                                TaskKind::Delete => {
+                                    ui.label(format!("{:.0}/s", r.speed));
+                                }
+                                _ => {
+                                    ui.label(format!("{}/s", human_size(r.speed as u64)));
+                                }
+                            }
                         }
                     });
                     row.col(|ui| {
-                        if running && r.speed > 0.0 {
+                        // No ETA for deletes: the object total is unknown until listing finishes.
+                        if running && r.info.kind != TaskKind::Delete && r.speed > 0.0 {
                             let remaining = r.info.size.saturating_sub(r.done) as f64;
                             ui.label(format_eta((remaining / r.speed) as u64));
                         }

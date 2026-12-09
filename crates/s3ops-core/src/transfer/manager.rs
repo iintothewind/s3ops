@@ -15,11 +15,15 @@ use uuid::Uuid;
 
 use super::body::RateLimiter;
 use super::conflict::{Claims, Conflicts};
+use super::copy::ObjectCopy;
+use super::delete::Deletion;
 use super::download::{Download, part_path};
 use super::journal::{Journal, NewTask, Progress, Stored};
-use super::plan::{DownloadEntry, UploadEntry};
+use super::plan::{CopyEntry, DownloadEntry, UploadEntry};
 use super::upload::Upload;
-use super::{ConflictChoice, Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
+use super::{
+    ConflictChoice, CopyTarget, Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState,
+};
 use crate::events::Event;
 use crate::s3::S3Session;
 
@@ -40,6 +44,19 @@ pub(crate) enum Msg {
         session: Arc<S3Session>,
         bucket: String,
         entries: Vec<DownloadEntry>,
+    },
+    /// Server-side copies (or moves) within one bucket; the same-bucket rule is checked before.
+    EnqueueCopies {
+        session: Arc<S3Session>,
+        bucket: String,
+        entries: Vec<CopyEntry>,
+        as_move: bool,
+    },
+    /// Delete tasks: each key on its own; a folder key ends in `/`.
+    EnqueueDeletes {
+        session: Arc<S3Session>,
+        bucket: String,
+        keys: Vec<String>,
     },
     Ctl(TaskId, TaskAction),
     CtlAll(TaskAllAction),
@@ -143,12 +160,14 @@ fn lane(kind: TaskKind) -> usize {
     match kind {
         TaskKind::Upload => 0,
         TaskKind::Download => 1,
+        TaskKind::Copy | TaskKind::Move => 2,
+        TaskKind::Delete => 3,
     }
 }
 
 pub(crate) struct Manager {
     tasks: BTreeMap<TaskId, Entry>,
-    lanes: [Lane; 2],
+    lanes: [Lane; 4],
     active: Option<Arc<S3Session>>,
     next_id: TaskId,
     journal: Option<Journal>,
@@ -175,7 +194,7 @@ impl Manager {
         };
         let mut manager = Self {
             tasks: BTreeMap::new(),
-            lanes: [Lane::new(), Lane::new()],
+            lanes: [Lane::new(), Lane::new(), Lane::new(), Lane::new()],
             active: None,
             next_id,
             journal,
@@ -203,6 +222,7 @@ impl Manager {
             key: s.key,
             local_path: s.local_path,
             size: s.size,
+            dest: None,
         };
         let done = s.progress.done_bytes();
         self.claims.claim_path(&info.local_path);
@@ -275,6 +295,9 @@ impl Manager {
         let s = session.settings();
         self.lanes[0].configure(s.upload.concurrent_files, s.network.upload_limit_kibps);
         self.lanes[1].configure(s.download.concurrent_files, s.network.download_limit_kibps);
+        // Server-side copies and deletes move no data through this machine: concurrency only.
+        self.lanes[2].configure(s.upload.concurrent_files, 0);
+        self.lanes[3].configure(s.upload.concurrent_files, 0);
     }
 
     fn add(&mut self, info: TaskInfo, session: &Arc<S3Session>, download: Option<Progress>, batch: u64) {
@@ -322,6 +345,7 @@ impl Manager {
                         key: e.key,
                         local_path: e.path,
                         size: e.size,
+                        dest: None,
                     };
                     self.add(info, &session, None, batch);
                 }
@@ -335,6 +359,47 @@ impl Manager {
                 let batch = self.take_batch();
                 for e in entries {
                     self.enqueue_download(&session, &bucket, e, batch);
+                }
+            }
+            Msg::EnqueueCopies {
+                session,
+                bucket,
+                entries,
+                as_move,
+            } => {
+                self.configure(&session);
+                let batch = self.take_batch();
+                let kind = if as_move { TaskKind::Move } else { TaskKind::Copy };
+                for e in entries {
+                    let info = TaskInfo {
+                        id: self.take_id(),
+                        kind,
+                        bucket: bucket.clone(),
+                        key: e.key,
+                        local_path: PathBuf::new(),
+                        size: e.size,
+                        dest: Some(CopyTarget {
+                            bucket: bucket.clone(),
+                            key: e.dest_key,
+                        }),
+                    };
+                    self.add(info, &session, None, batch);
+                }
+            }
+            Msg::EnqueueDeletes { session, bucket, keys } => {
+                self.configure(&session);
+                let batch = self.take_batch();
+                for key in keys {
+                    let info = TaskInfo {
+                        id: self.take_id(),
+                        kind: TaskKind::Delete,
+                        bucket: bucket.clone(),
+                        key,
+                        local_path: PathBuf::new(),
+                        size: 0,
+                        dest: None,
+                    };
+                    self.add(info, &session, None, batch);
                 }
             }
             Msg::Ctl(id, action) => self.control(id, action),
@@ -461,11 +526,12 @@ impl Manager {
         self.next_batch
     }
 
-    /// Frees the target of a task that no longer needs it.
+    /// Frees the target of a task that no longer needs it. Copy/Move/Delete claim nothing.
     fn release(&self, info: &TaskInfo) {
         match info.kind {
             TaskKind::Upload => self.claims.release_key(&info.bucket, &info.key),
             TaskKind::Download => self.claims.release_path(&info.local_path),
+            TaskKind::Copy | TaskKind::Move | TaskKind::Delete => {}
         }
     }
 
@@ -529,6 +595,7 @@ impl Manager {
             key: e.key,
             local_path: e.path,
             size: e.size,
+            dest: None,
         };
         self.add(info, session, Some(Progress::default()), batch);
     }
@@ -644,42 +711,72 @@ impl Manager {
                 message: format!("{key}: {message}"),
             })
         });
-        match &entry.download {
-            None => {
+        match entry.info.kind {
+            TaskKind::Copy | TaskKind::Move => {
                 entry.progress.store(0, Ordering::Relaxed);
-                let upload = Upload {
+                let copy = ObjectCopy {
                     session,
                     task: entry.info.clone(),
                     progress: entry.progress.clone(),
-                    limiter,
                     cancel: token,
                     warn,
-                    conflicts,
                 };
                 tokio::spawn(async move {
-                    let result = upload.run().await;
+                    let result = copy.run().await;
                     let _ = tx.send(Msg::Finished { id, result });
                 });
             }
-            Some(state) => {
-                let done = state.lock().expect("download state poisoned").done_bytes();
-                entry.progress.store(done, Ordering::Relaxed);
-                let download = Download {
+            TaskKind::Delete => {
+                // Progress counts deleted objects and survives Pause/Resume: never reset it here.
+                let deletion = Deletion {
                     session,
                     task: entry.info.clone(),
                     progress: entry.progress.clone(),
-                    limiter,
                     cancel: token,
                     warn,
-                    state: state.clone(),
-                    journal,
-                    conflicts,
                 };
                 tokio::spawn(async move {
-                    let result = download.run().await;
+                    let result = deletion.run().await;
                     let _ = tx.send(Msg::Finished { id, result });
                 });
             }
+            TaskKind::Upload | TaskKind::Download => match &entry.download {
+                None => {
+                    entry.progress.store(0, Ordering::Relaxed);
+                    let upload = Upload {
+                        session,
+                        task: entry.info.clone(),
+                        progress: entry.progress.clone(),
+                        limiter,
+                        cancel: token,
+                        warn,
+                        conflicts,
+                    };
+                    tokio::spawn(async move {
+                        let result = upload.run().await;
+                        let _ = tx.send(Msg::Finished { id, result });
+                    });
+                }
+                Some(state) => {
+                    let done = state.lock().expect("download state poisoned").done_bytes();
+                    entry.progress.store(done, Ordering::Relaxed);
+                    let download = Download {
+                        session,
+                        task: entry.info.clone(),
+                        progress: entry.progress.clone(),
+                        limiter,
+                        cancel: token,
+                        warn,
+                        state: state.clone(),
+                        journal,
+                        conflicts,
+                    };
+                    tokio::spawn(async move {
+                        let result = download.run().await;
+                        let _ = tx.send(Msg::Finished { id, result });
+                    });
+                }
+            },
         }
         self.set_state(id, TaskState::Running, None);
     }
@@ -697,10 +794,16 @@ impl Manager {
         let info = entry.info.clone();
         match (state, result) {
             (TaskState::Running, Ok(())) => {
-                entry.progress.store(size, Ordering::Relaxed);
+                // Delete counts objects; store()ing its byte size would wipe the tally.
+                let done = if kind == TaskKind::Delete {
+                    entry.progress.load(Ordering::Relaxed)
+                } else {
+                    entry.progress.store(size, Ordering::Relaxed);
+                    size
+                };
                 self.emit(Event::TaskProgress {
                     id,
-                    bytes_done: size,
+                    bytes_done: done,
                     speed: 0.0,
                 });
                 self.set_state(id, TaskState::Completed, None);
@@ -713,7 +816,13 @@ impl Manager {
                 }
             }
             (TaskState::Running, Err(Failure::Error(e))) => {
-                let verb = if kind == TaskKind::Upload { "Upload" } else { "Download" };
+                let verb = match kind {
+                    TaskKind::Upload => "Upload",
+                    TaskKind::Download => "Download",
+                    TaskKind::Copy | TaskKind::Move if kind == TaskKind::Move => "Move",
+                    TaskKind::Copy | TaskKind::Move => "Copy",
+                    TaskKind::Delete => "Delete",
+                };
                 self.log(LogLevel::Error, format!("{verb} of {} failed: {e}", info.key));
                 self.set_state(id, TaskState::Failed, Some(e));
             }
@@ -766,10 +875,15 @@ impl Manager {
     }
 }
 
-/// `bucket/key` for uploads, `key → local path` for downloads.
+/// `bucket/key` for uploads, `key → local path` for downloads, `src → dest` for copies.
 fn describe(info: &TaskInfo) -> String {
     match info.kind {
         TaskKind::Upload => format!("{}/{}", info.bucket, info.key),
         TaskKind::Download => format!("{} to {}", info.key, info.local_path.display()),
+        TaskKind::Copy | TaskKind::Move => match &info.dest {
+            Some(dest) => format!("{}/{} → {}/{}", info.bucket, info.key, dest.bucket, dest.key),
+            None => format!("{}/{}", info.bucket, info.key),
+        },
+        TaskKind::Delete => format!("{}/{}", info.bucket, info.key),
     }
 }

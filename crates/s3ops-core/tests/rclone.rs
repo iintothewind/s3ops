@@ -994,3 +994,92 @@ fn updated_settings_apply_to_files_started_afterwards() {
     assert!(tasks.max_running >= 2, "still ran {} at once", tasks.max_running);
     assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
 }
+
+// --- server-side copy, move and delete ----------------------------------------------------------
+
+#[test]
+fn copies_moves_and_deletes_files_and_folders() {
+    let Some(server) = serve(|root| {
+        for key in ["ops/p/a.txt", "ops/p/sub/b.txt"] {
+            touch(&root.join(key));
+        }
+    }) else {
+        return;
+    };
+    let core = core_for(&server, upload_settings());
+    let ops = server.root.path().join("ops");
+
+    // Copy into `q/`: the destination mirrors the selection below the root, sources stay put.
+    core.send(Command::EnqueueCopies {
+        bucket: "ops".into(),
+        root: "p/".into(),
+        dest_prefix: "q/".into(),
+        files: vec![("p/a.txt".to_owned(), 1)],
+        prefixes: vec!["p/sub/".to_owned()],
+        as_move: false,
+    });
+    let mut tasks = Tasks::default();
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 2 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert_eq!(fs::read(ops.join("q/a.txt")).unwrap(), b"x");
+    assert_eq!(fs::read(ops.join("q/sub/b.txt")).unwrap(), b"x");
+    assert!(ops.join("p/a.txt").exists() && ops.join("p/sub/b.txt").exists());
+
+    // Move into `r/`: same layout, but each source is deleted once its copy completed.
+    core.send(Command::EnqueueCopies {
+        bucket: "ops".into(),
+        root: "p/".into(),
+        dest_prefix: "r/".into(),
+        files: vec![("p/a.txt".to_owned(), 1)],
+        prefixes: vec!["p/sub/".to_owned()],
+        as_move: true,
+    });
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 4 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert_eq!(fs::read(ops.join("r/a.txt")).unwrap(), b"x");
+    assert_eq!(fs::read(ops.join("r/sub/b.txt")).unwrap(), b"x");
+    assert!(!ops.join("p/a.txt").exists(), "move left the source behind");
+    assert!(!ops.join("p/sub/b.txt").exists(), "move left the source behind");
+
+    // Delete: a folder key removes everything below it, a plain key one object. `top.bin` is
+    // created through S3 (not straight on disk): rclone serve caches directory listings for five
+    // minutes and would answer the DELETE with success without removing an unseen file.
+    let src = tempfile::Builder::new().prefix("s3ops-src-").tempdir().unwrap();
+    fs::write(src.path().join("top.bin"), b"z").unwrap();
+    core.send(Command::EnqueueUploads {
+        bucket: "ops".into(),
+        prefix: String::new(),
+        paths: vec![src.path().join("top.bin")],
+    });
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 5 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    core.send(Command::EnqueueDeletes {
+        bucket: "ops".into(),
+        keys: vec!["q/".to_owned(), "top.bin".to_owned()],
+    });
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 7 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    // rclone also removes directories that became empty, so a missing `q` counts as deleted.
+    let left = fs::read_dir(ops.join("q")).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "folder delete left objects");
+    assert!(!ops.join("top.bin").exists());
+}
+
+#[test]
+fn paste_onto_the_source_is_refused_with_a_log() {
+    let Some(server) = serve(|root| fs::create_dir(root.join("ref")).unwrap()) else {
+        return;
+    };
+    let core = core_for(&server, upload_settings());
+    core.send(Command::EnqueueCopies {
+        bucket: "ref".into(),
+        root: "p/".into(),
+        dest_prefix: "p/".into(),
+        files: vec![("p/a.txt".to_owned(), 1)],
+        prefixes: Vec::new(),
+        as_move: false,
+    });
+    let mut tasks = Tasks::default();
+    tasks.pump_until(&core, 20, |t| t.logs.iter().any(|m| m.contains("Paste refused")));
+    assert!(tasks.keys.is_empty(), "a refused paste must queue nothing");
+}
