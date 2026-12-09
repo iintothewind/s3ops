@@ -205,12 +205,23 @@ impl Default for NetworkSettings {
     }
 }
 
+/// UI colour scheme (`general.theme`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralSettings {
     pub list_page_size: u32,
     pub search_max_results: u32,
     pub presign_expiry_s: u32,
+    pub theme: ThemeChoice,
 }
 
 impl Default for GeneralSettings {
@@ -219,6 +230,7 @@ impl Default for GeneralSettings {
             list_page_size: 1000,
             search_max_results: 10_000,
             presign_expiry_s: 3600,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -507,6 +519,7 @@ mod tests {
         }
         settings.upload.use_acceleration = true;
         settings.download.default_dir = Some(std::env::temp_dir().join("s3ops downloads 下载"));
+        settings.general.theme = ThemeChoice::Dark;
 
         let mut aws = Account::new("AWS prod", AccountKind::AmazonS3);
         aws.bookmarks = vec![

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/s3ops-core", "crates/s3ops-gui"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/iintothewind/s3ops"
@@ -23,6 +23,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 crossbeam-channel = "0.5"
 directories = "6"
 eframe = "0.38"
+egui-phosphor = "0.15"
 egui_extras = "0.38"
 getrandom = "0.4"
 globset = "0.4"

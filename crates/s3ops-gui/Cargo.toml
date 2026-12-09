@@ -27,6 +27,7 @@ minimum_system_version = "12.0"
 [dependencies]
 s3ops-core.workspace = true
 eframe.workspace = true
+egui-phosphor.workspace = true
 egui_extras.workspace = true
 rfd.workspace = true
 uuid.workspace = true

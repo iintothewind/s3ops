@@ -1,7 +1,7 @@
 //! Account dialogs: Manage Accounts, Edit Account (ACC-1, ACC-2, ACC-5, ACC-6), Unlock,
 //! delete confirmation (ACC-3).
 
-use eframe::egui::{self, Color32, ComboBox, Id, Modal, RichText, TextEdit};
+use eframe::egui::{self, ComboBox, Id, Modal, RichText, TextEdit};
 use s3ops_core::config::{AWS_ENDPOINT, Account, AccountKind, Config, DEFAULT_REGION, SecretRef};
 use s3ops_core::events::ReqId;
 use s3ops_core::format::local_time;
@@ -10,10 +10,7 @@ use s3ops_core::secrets::Credentials;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
-const OK: Color32 = Color32::from_rgb(60, 170, 80);
-/// Private objects are normal, so "Blocked" is a caution colour, not the error red.
-const BLOCKED: Color32 = Color32::from_rgb(230, 160, 40);
+use crate::theme::{self, icons};
 
 fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
@@ -265,7 +262,7 @@ impl EditAccount {
                                 .hint_text(unchanged)
                                 .desired_width(280.0),
                         );
-                        ui.toggle_value(&mut self.show_secret, "👁").on_hover_text("Show / hide");
+                        ui.toggle_value(&mut self.show_secret, icons::EYE).on_hover_text("Show / hide");
                     });
                     ui.end_row();
 
@@ -334,16 +331,16 @@ impl EditAccount {
                 }
                 match &self.test_result {
                     Some(Ok(text)) => {
-                        ui.label(RichText::new(text).color(OK));
+                        ui.label(RichText::new(text).color(theme::success(ui)));
                     }
                     Some(Err(text)) => {
-                        ui.label(RichText::new(text).color(ERROR));
+                        ui.label(RichText::new(text).color(theme::error(ui)));
                     }
                     None => {}
                 }
             });
             if let Some(error) = &self.error {
-                ui.label(RichText::new(error).color(ERROR));
+                ui.label(RichText::new(error).color(theme::error(ui)));
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -403,7 +400,7 @@ impl Unlock {
                 self.focused = true;
             }
             if self.wrong_password {
-                ui.label(RichText::new("Wrong password").color(ERROR));
+                ui.label(RichText::new("Wrong password").color(theme::error(ui)));
             }
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
@@ -531,7 +528,7 @@ impl BucketPropsDialog {
                             }
                             Some(Err(e)) => {
                                 ui.strong("Error");
-                                ui.label(RichText::new(e).color(ERROR));
+                                ui.label(RichText::new(e).color(theme::error(ui)));
                                 ui.end_row();
                             }
                             Some(Ok(rows)) => {
@@ -542,9 +539,9 @@ impl BucketPropsDialog {
                                             ui.add(egui::Label::new(RichText::new(v).monospace()).wrap())
                                         }
                                         PropValue::NotConfigured => ui.weak("Not configured"),
-                                        PropValue::Denied => ui.label(RichText::new("Access denied").color(ERROR)),
+                                        PropValue::Denied => ui.label(RichText::new("Access denied").color(theme::error(ui))),
                                         PropValue::Error(e) => {
-                                            ui.add(egui::Label::new(RichText::new(e).color(ERROR)).wrap())
+                                            ui.add(egui::Label::new(RichText::new(e).color(theme::error(ui))).wrap())
                                         }
                                     };
                                     ui.end_row();
@@ -569,15 +566,16 @@ impl BucketPropsDialog {
 pub fn url_access_label(ui: &mut egui::Ui, status: &UrlStatus) {
     match status {
         UrlStatus::Public => {
-            ui.label(RichText::new("Public").color(OK))
+            ui.label(RichText::new("Public").color(theme::success(ui)))
                 .on_hover_text("Opens without credentials");
         }
+        // Private objects are normal, so "Blocked" is a caution colour, not the error red.
         UrlStatus::NotPublic => {
-            ui.label(RichText::new("Blocked").color(BLOCKED))
+            ui.label(RichText::new("Blocked").color(theme::warn(ui)))
                 .on_hover_text("HTTP 403 Forbidden: anonymous access is not allowed");
         }
         UrlStatus::Error(e) => {
-            ui.label(RichText::new("Blocked").color(BLOCKED))
+            ui.label(RichText::new("Blocked").color(theme::warn(ui)))
                 .on_hover_text(e.as_str());
         }
     }
@@ -618,7 +616,7 @@ impl WebUrlsDialog {
                     });
                 }
                 Some(Err(e)) => {
-                    ui.label(RichText::new(e).color(ERROR));
+                    ui.label(RichText::new(e).color(theme::error(ui)));
                 }
                 Some(Ok(rows)) => {
                     ui.horizontal(|ui| {
@@ -635,7 +633,7 @@ impl WebUrlsDialog {
                                     if row.presign_req.is_some() {
                                         ui.spinner();
                                     } else if let Some(Err(e)) = &row.presigned {
-                                        ui.label(RichText::new(e).color(ERROR));
+                                        ui.label(RichText::new(e).color(theme::error(ui)));
                                     } else if row.presigned.is_none() && ui.button("Presign").clicked() {
                                         action = Some(WebUrlsAction::Presign {
                                             index,

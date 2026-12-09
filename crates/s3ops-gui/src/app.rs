@@ -1,6 +1,6 @@
 //! Main window (docs/requirements.md §5): menu bar, bucket tree, path bar, file table, pager.
 
-use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
+use eframe::egui::{self, Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
 use s3ops_core::config::{Account, Bookmark, Config, ConfigStore};
 use s3ops_core::events::{Command, Event, ReqId};
 use s3ops_core::format::{human_size, local_time};
@@ -23,8 +23,8 @@ use crate::file_table::{FileTable, RowKind, TableEvent};
 use crate::listing::PagedListing;
 use crate::options::{ConflictDialog, OptionsAction, OptionsDialog};
 use crate::tasks::Tasks;
+use crate::theme::{self, icons};
 
-const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
 const ACCOUNT_KEYS: [Key; 9] = [
     Key::Num1,
     Key::Num2,
@@ -805,7 +805,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     if ui
-                        .add_enabled(paste_enabled, egui::Button::new("Paste"))
+                        .add_enabled(paste_enabled, egui::Button::new(format!("{} Paste", icons::CLIPBOARD)))
                         .on_hover_text(paste_tip)
                         .clicked()
                     {
@@ -814,7 +814,7 @@ impl App {
                     ui.separator();
                     let copy_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::C));
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("Copy"))
+                        .add_enabled(has_sel, egui::Button::new(format!("{} Copy", icons::COPY)))
                         .on_hover_text(copy_tip)
                         .clicked()
                     {
@@ -822,7 +822,7 @@ impl App {
                     }
                     let cut_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::X));
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("Cut"))
+                        .add_enabled(has_sel, egui::Button::new(format!("{} Cut", icons::SCISSORS)))
                         .on_hover_text(cut_tip)
                         .clicked()
                     {
@@ -830,7 +830,7 @@ impl App {
                     }
                     let delete_tip = ctx.format_shortcut(&shortcut(Modifiers::NONE, Key::Delete));
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("Delete…"))
+                        .add_enabled(has_sel, egui::Button::new(format!("{} Delete…", icons::TRASH)))
                         .on_hover_text(delete_tip)
                         .clicked()
                     {
@@ -1077,6 +1077,143 @@ impl App {
 
     // --- views ---------------------------------------------------------------------------------
 
+    /// Icon toolbar below the menu bar: upload/download, clipboard, refresh, per-item actions and
+    /// Options. Enabled states mirror `context_menu` and the keyboard shortcuts.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let has_sel = self.table.has_selection();
+        let listing_open = self.listing.is_some();
+        let ready = matches!(self.status, AccountStatus::Ready);
+        let has_files = !self.table.selected_files().is_empty();
+        let paste_enabled = match (&self.clipboard, self.listing.as_ref()) {
+            (Some(c), Some(l)) => c.bucket == l.bucket,
+            _ => false,
+        };
+        let paste_tip = match &self.clipboard {
+            None => "Nothing copied yet.".to_owned(),
+            Some(_) if paste_enabled => ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::V)),
+            Some(_) => "Copy and move stay within one bucket.".to_owned(),
+        };
+        let copy_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::C));
+        let cut_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::X));
+        let delete_tip = ctx.format_shortcut(&shortcut(Modifiers::NONE, Key::Delete));
+        let urls_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::U));
+        let props_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::P));
+
+        let mut picked: Option<Vec<PathBuf>> = None;
+        let (mut download, mut copy, mut cut, mut paste, mut delete) = (false, false, false, false, false);
+        let (mut refresh, mut web_urls, mut props, mut options) = (false, false, false, false);
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(listing_open, |ui| {
+                ui.menu_button(format!("{} Upload {}", icons::UPLOAD_SIMPLE, icons::CARET_DOWN), |ui| {
+                    if ui.button("Files…").clicked() {
+                        picked = rfd::FileDialog::new().set_title("Upload files").pick_files();
+                    }
+                    if ui.button("Folder…").clicked() {
+                        picked = rfd::FileDialog::new().set_title("Upload folder").pick_folders();
+                    }
+                });
+            });
+            if ui
+                .add_enabled(has_sel, egui::Button::new(format!("{} Download", icons::DOWNLOAD_SIMPLE)))
+                .on_hover_text("Download the selection to a folder")
+                .clicked()
+            {
+                download = true;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_sel, egui::Button::new(format!("{} Copy", icons::COPY)))
+                .on_hover_text(&copy_tip)
+                .clicked()
+            {
+                copy = true;
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(format!("{} Cut", icons::SCISSORS)))
+                .on_hover_text(&cut_tip)
+                .clicked()
+            {
+                cut = true;
+            }
+            if ui
+                .add_enabled(paste_enabled, egui::Button::new(format!("{} Paste", icons::CLIPBOARD)))
+                .on_hover_text(paste_tip)
+                .clicked()
+            {
+                paste = true;
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(format!("{} Delete…", icons::TRASH)))
+                .on_hover_text(&delete_tip)
+                .clicked()
+            {
+                delete = true;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(ready, egui::Button::new(format!("{} Refresh", icons::ARROW_CLOCKWISE)))
+                .on_hover_text("Refresh (F5)")
+                .clicked()
+            {
+                refresh = true;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_files, egui::Button::new(format!("{} Web URLs", icons::LINK)))
+                .on_hover_text(&urls_tip)
+                .clicked()
+            {
+                web_urls = true;
+            }
+            if ui
+                .add_enabled(listing_open, egui::Button::new(format!("{} Bucket properties", icons::INFO)))
+                .on_hover_text(&props_tip)
+                .clicked()
+            {
+                props = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(format!("{} Options", icons::GEAR_SIX)).clicked() {
+                    options = true;
+                }
+            });
+        });
+
+        if let Some(paths) = picked {
+            self.enqueue_uploads(paths);
+        }
+        if download {
+            self.download_selection();
+        }
+        if copy {
+            self.copy_selection(false);
+        }
+        if cut {
+            self.copy_selection(true);
+        }
+        if paste {
+            self.paste();
+        }
+        if delete {
+            self.ask_delete();
+        }
+        if refresh {
+            self.refresh_buckets();
+            self.refresh_listing();
+        }
+        if web_urls {
+            self.open_web_urls();
+        }
+        if props {
+            self.open_bucket_props();
+        }
+        if options {
+            self.dialogs.options = Some(OptionsDialog::new(&self.config.settings));
+        }
+    }
+
     fn menus(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Accounts", |ui| {
@@ -1189,7 +1326,7 @@ impl App {
                 let ready = matches!(self.status, AccountStatus::Ready);
                 for b in &bookmarks {
                     if ui
-                        .add_enabled(ready, egui::Button::new(format!("★ {}", b.name)))
+                        .add_enabled(ready, egui::Button::new(format!("{} {}", icons::STAR, b.name)))
                         .on_hover_text(b.location())
                         .clicked()
                     {
@@ -1210,14 +1347,11 @@ impl App {
 
     fn bucket_tree(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Buckets");
+            ui.label(theme::semibold(ui, "Buckets"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let enabled = matches!(self.status, AccountStatus::Ready);
-                if ui
-                    .add_enabled(enabled, egui::Button::new("⟳"))
-                    .on_hover_text("Refresh (F5)")
-                    .clicked()
-                {
+                let button = egui::Button::new(icons::ARROW_CLOCKWISE).frame_when_inactive(false);
+                if ui.add_enabled(enabled, button).on_hover_text("Refresh (F5)").clicked() {
                     self.refresh_buckets();
                 }
                 if self.buckets_loading {
@@ -1248,7 +1382,7 @@ impl App {
                 return;
             }
             AccountStatus::Failed(e) => {
-                ui.label(RichText::new(e).color(ERROR));
+                ui.label(RichText::new(e).color(theme::error(ui)));
                 return;
             }
             AccountStatus::Ready => {}
@@ -1257,13 +1391,13 @@ impl App {
         if !bookmarks.is_empty() {
             let here = self.listing.as_ref().map(|l| (l.bucket.clone(), l.prefix.clone()));
             let mut open = None;
-            egui::CollapsingHeader::new("Bookmarks")
+            egui::CollapsingHeader::new(theme::semibold(ui, "Bookmarks"))
                 .default_open(true)
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for b in &bookmarks {
                         let selected = here.as_ref().is_some_and(|(bk, p)| *bk == b.bucket && *p == b.prefix);
-                        if ui
-                            .selectable_label(selected, format!("★ {}", b.name))
+                        if theme::nav_item(ui, selected, icons::STAR, theme::GOLD, &b.name)
                             .on_hover_text(b.location())
                             .clicked()
                         {
@@ -1277,14 +1411,15 @@ impl App {
             }
         }
         if let Some(e) = &self.buckets_error {
-            ui.label(RichText::new(e).color(ERROR));
+            ui.label(RichText::new(e).color(theme::error(ui)));
         }
         let current = self.listing.as_ref().map(|l| l.bucket.clone());
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for b in &self.buckets {
                 let selected = current.as_deref() == Some(b.name.as_str());
-                if ui.selectable_label(selected, format!("🗄 {}", b.name)).clicked() {
+                if theme::nav_item(ui, selected, icons::ARCHIVE_BOX, theme::accent(ui), &b.name).clicked() {
                     clicked = Some(b.name.clone());
                 }
             }
@@ -1302,9 +1437,15 @@ impl App {
             ui.label("Path:");
             let star = ui.ctx().format_shortcut(&shortcut(Modifiers::COMMAND, Key::D));
             let (icon, tip) = if bookmarked {
-                ("★", format!("Remove bookmark ({star})"))
+                (
+                    RichText::new(icons::STAR).color(theme::GOLD),
+                    format!("Remove bookmark ({star})"),
+                )
             } else {
-                ("☆", format!("Bookmark this folder ({star})"))
+                (
+                    RichText::new(icons::STAR).color(ui.visuals().weak_text_color()),
+                    format!("Bookmark this folder ({star})"),
+                )
             };
             let response = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1342,8 +1483,6 @@ impl App {
 
         egui::Panel::bottom("file_footer").show(ui, |ui| {
             let mut goto = None;
-            let mut refresh = false;
-            let mut download = false;
             if let Some(r) = &self.search.results {
                 ui.horizontal(|ui| {
                     if r.running {
@@ -1356,19 +1495,25 @@ impl App {
                         r.scanned
                     ));
                     if r.limit_reached {
-                        ui.label(RichText::new("Result limit reached — refine the pattern").color(ERROR));
+                        ui.label(RichText::new("Result limit reached — refine the pattern").color(theme::error(ui)));
                     }
                     if let Some(e) = &r.error {
-                        ui.label(RichText::new(e).color(ERROR));
+                        ui.label(RichText::new(e).color(theme::error(ui)));
                     }
                 });
             } else if let Some(l) = &self.listing {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(l.has_prev(), egui::Button::new("◀ Prev")).clicked() {
+                    if ui
+                        .add_enabled(l.has_prev(), egui::Button::new(format!("{} Prev", icons::CARET_LEFT)))
+                        .clicked()
+                    {
                         goto = Some(l.current() - 1);
                     }
                     ui.label(format!("Page {}", l.current() + 1));
-                    if ui.add_enabled(l.has_next(), egui::Button::new("Next ▶")).clicked() {
+                    if ui
+                        .add_enabled(l.has_next(), egui::Button::new(format!("Next {}", icons::CARET_RIGHT)))
+                        .clicked()
+                    {
                         goto = Some(l.current() + 1);
                     }
                     if let Some((a, b)) = l.item_range() {
@@ -1383,53 +1528,23 @@ impl App {
                     }
                 });
             }
-            let mut picked = None;
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.listing.is_some(), |ui| {
-                    ui.menu_button("⬆ Upload ▾", |ui| {
-                        if ui.button("Files…").clicked() {
-                            picked = rfd::FileDialog::new().set_title("Upload files").pick_files();
-                        }
-                        if ui.button("Folder…").clicked() {
-                            picked = rfd::FileDialog::new().set_title("Upload folder").pick_folders();
-                        }
-                    });
+            if self.search.results.is_none() {
+                ui.horizontal(|ui| {
+                    if let Some(e) = self.listing.as_ref().and_then(|l| l.error()) {
+                        ui.label(RichText::new(e).color(theme::error(ui)));
+                    } else if self.listing.is_some() {
+                        ui.label(self.table.summary());
+                    }
                 });
-                if ui
-                    .add_enabled(self.table.has_selection(), egui::Button::new("⬇ Download"))
-                    .clicked()
-                {
-                    download = true;
-                }
-                if ui
-                    .add_enabled(self.listing.is_some(), egui::Button::new("⟳ Refresh"))
-                    .clicked()
-                {
-                    refresh = true;
-                }
-                ui.separator();
-                if self.search.results.is_some() {
-                } else if let Some(e) = self.listing.as_ref().and_then(|l| l.error()) {
-                    ui.label(RichText::new(e).color(ERROR));
-                } else if self.listing.is_some() {
-                    ui.label(self.table.summary());
-                }
-            });
+            }
             if let Some(index) = goto {
                 self.goto_page(index);
             }
-            if download {
-                self.download_selection();
-            }
-            if refresh {
-                self.refresh_listing();
-            }
-            if let Some(paths) = picked {
-                self.enqueue_uploads(paths);
-            }
         });
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).fill(ui.visuals().extreme_bg_color))
+            .show(ui, |ui| {
             if self.listing.is_none() {
                 ui.centered_and_justified(|ui| ui.label("Select a bucket."));
                 return;
@@ -1479,7 +1594,7 @@ impl App {
                     self.cancel_search();
                 }
             }
-            if self.search.results.is_some() && ui.button("✕ Close results").clicked() {
+            if self.search.results.is_some() && ui.button(format!("{} Close results", icons::X)).clicked() {
                 self.end_search();
             }
             if changed && self.search.results.is_none() {
@@ -1530,8 +1645,8 @@ impl App {
                         ui.monospace(&line.time);
                         let (text, color) = match line.level {
                             LogLevel::Info => ("INFO ", ui.visuals().text_color()),
-                            LogLevel::Warn => ("WARN ", Color32::from_rgb(200, 140, 20)),
-                            LogLevel::Error => ("ERROR", ERROR),
+                            LogLevel::Warn => ("WARN ", theme::warn(ui)),
+                            LogLevel::Error => ("ERROR", theme::error(ui)),
                         };
                         ui.label(RichText::new(text).monospace().color(color));
                         ui.label(&line.message);
@@ -1571,7 +1686,7 @@ impl App {
                 return;
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(e).color(ERROR));
+                ui.label(RichText::new(e).color(theme::error(ui)));
                 return;
             }
             Some(Ok(head)) => match self.dock.tab {
@@ -1601,14 +1716,14 @@ impl App {
                 (AccountStatus::Locked, Some(a)) => ui.label(format!("{} — locked", a.name)),
                 (AccountStatus::Ready, Some(a)) => ui.label(&a.name),
                 (AccountStatus::Failed(_), Some(a)) => {
-                    ui.label(RichText::new(format!("{} — error", a.name)).color(ERROR))
+                    ui.label(RichText::new(format!("{} — error", a.name)).color(theme::error(ui)))
                 }
             };
             self.url_status(ui);
             if let Some(m) = &self.message {
                 ui.separator();
-                ui.label(RichText::new(m).color(ERROR));
-                if ui.small_button("✕").clicked() {
+                ui.label(RichText::new(m).color(theme::error(ui)));
+                if ui.small_button(icons::X).clicked() {
                     self.message = None;
                 }
             }
@@ -1627,7 +1742,7 @@ impl App {
                 ui.weak("Loading web URL…");
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("Web URL: {e}")).color(ERROR));
+                ui.label(RichText::new(format!("Web URL: {e}")).color(theme::error(ui)));
             }
             Some(Ok(info)) => {
                 if ui.small_button("Copy").on_hover_text("Copy the web URL").clicked() {
@@ -1723,6 +1838,7 @@ impl App {
                     match self.save_config() {
                         Ok(()) => {
                             self.dialogs.options = None;
+                            theme::apply(ctx, settings.general.theme);
                             self.core.send(Command::UpdateSettings(settings));
                         }
                         Err(e) => {
@@ -1797,6 +1913,8 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menus(ui));
+        let toolbar_frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 4));
+        egui::Panel::top("toolbar").frame(toolbar_frame).show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("dock")
             .resizable(true)

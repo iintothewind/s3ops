@@ -2,6 +2,31 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.4.0 — 2026-12-09
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.4.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.4.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icons; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.4.0-macos-aarch64.zip`: `s3ops.app` |
+
+### New
+
+- **Office-style theme.** A Fluent-inspired look with the Inter font (bundled) and a refined light and dark palette, including softer buttons, headers, tables and menus. Choose System / Light / Dark under Options → General; "System" follows the OS setting (default). The choice is stored in `config.toml` (`[general] theme`) and applies immediately after Save.
+- **Toolbar.** A new icon toolbar above the file list: Upload ▾, Download, Copy, Cut, Paste, Delete, Refresh, Web URLs, Bucket properties and Options — the same actions as the context menu, with shortcut hints on hover and disabled states kept in sync. The duplicate buttons in the status line were removed; that row now shows only status text.
+- **Explorer-style bucket sidebar.** Buckets are full-width navigation rows with an accent-coloured icon, 26 px clickable height and whole-row highlight on hover/selection; bookmarks use a gold star for both "add bookmark" (path bar) and the list.
+
+### Changed
+
+- Emoji icons replaced by Phosphor vector icons throughout (menu, tasks, table sort arrows, file/folder badges), so they render consistently instead of as system emoji squares.
+- Uniform row heights in the file table and task list; status colours follow the active theme.
+
+### Note
+
+- The new `[general] theme` key is ignored by older s3ops versions and dropped if an older version saves the configuration, so go back to v0.3.x only before relying on a specific theme setting.
+
 ## v0.3.0 — 2026-12-07
 
 ### Downloads

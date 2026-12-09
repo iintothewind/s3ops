@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Align, Color32, Layout, ProgressBar, RichText};
+use eframe::egui::{self, Align, Layout, ProgressBar, RichText};
 use egui_extras::{Column, TableBuilder};
 use s3ops_core::events::Command;
 use s3ops_core::format::human_size;
 use s3ops_core::transfer::{TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
 
-const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
+use crate::theme::{self, icons};
 
 pub struct TaskRow {
     pub info: TaskInfo,
@@ -177,7 +177,7 @@ impl Tasks {
             return commands;
         }
         ui.style_mut().interaction.selectable_labels = false;
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
         TableBuilder::new(ui)
             .id_salt("tasks_table")
             .striped(true)
@@ -194,7 +194,7 @@ impl Tasks {
             .header(row_height, |mut header| {
                 for title in ["Task", "Size", "%", "Progress", "Status", "Speed", "ETA", ""] {
                     header.col(|ui| {
-                        ui.strong(title);
+                        ui.label(theme::semibold(ui, title));
                     });
                 }
             })
@@ -208,11 +208,11 @@ impl Tasks {
                         (r.done as f64 / r.info.size as f64).min(1.0) as f32
                     };
                     let arrow = match r.info.kind {
-                        TaskKind::Upload => "⬆",
-                        TaskKind::Download => "⬇",
-                        TaskKind::Copy => "→",
-                        TaskKind::Move => "✂",
-                        TaskKind::Delete => "✕",
+                        TaskKind::Upload => icons::UPLOAD_SIMPLE,
+                        TaskKind::Download => icons::DOWNLOAD_SIMPLE,
+                        TaskKind::Copy => icons::COPY,
+                        TaskKind::Move => icons::SCISSORS,
+                        TaskKind::Delete => icons::TRASH,
                     };
                     let dest = r.info.dest.as_ref().map(|d| format!("{}/{}", d.bucket, d.key));
                     row.col(|ui| {
@@ -237,11 +237,11 @@ impl Tasks {
                         ui.label(format!("{:.0}%", fraction * 100.0));
                     });
                     row.col(|ui| {
-                        ui.add(ProgressBar::new(fraction).desired_height(row_height - 8.0));
+                        ui.add(ProgressBar::new(fraction).desired_height(row_height - 14.0));
                     });
                     row.col(|ui| match &r.error {
                         Some(e) => {
-                            ui.label(RichText::new(state_label(r.state)).color(ERROR))
+                            ui.label(RichText::new(state_label(r.state)).color(theme::error(ui)))
                                 .on_hover_text(e);
                         }
                         None => {
@@ -278,18 +278,18 @@ impl Tasks {
                         };
                         match r.state {
                             TaskState::Queued | TaskState::Running => {
-                                act(ui, "⏸", "Pause", TaskAction::Pause);
-                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                                act(ui, icons::PAUSE, "Pause", TaskAction::Pause);
+                                act(ui, icons::X, "Cancel", TaskAction::Cancel);
                             }
                             TaskState::Paused => {
-                                act(ui, "▶", "Resume", TaskAction::Resume);
-                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                                act(ui, icons::PLAY, "Resume", TaskAction::Resume);
+                                act(ui, icons::X, "Cancel", TaskAction::Cancel);
                             }
                             TaskState::Failed => {
-                                act(ui, "↻", "Retry", TaskAction::Retry);
-                                act(ui, "✕", "Cancel", TaskAction::Cancel);
+                                act(ui, icons::ARROW_CLOCKWISE, "Retry", TaskAction::Retry);
+                                act(ui, icons::X, "Cancel", TaskAction::Cancel);
                             }
-                            TaskState::Cancelled => act(ui, "↻", "Retry", TaskAction::Retry),
+                            TaskState::Cancelled => act(ui, icons::ARROW_CLOCKWISE, "Retry", TaskAction::Retry),
                             TaskState::Completed => {}
                         }
                     });

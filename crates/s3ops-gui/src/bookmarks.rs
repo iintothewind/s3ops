@@ -3,6 +3,8 @@
 use eframe::egui::{self, Id, Modal, RichText, TextEdit};
 use s3ops_core::config::{Bookmark, default_bookmark_name};
 
+use crate::theme::icons;
+
 pub struct BookmarksDialog {
     pub account_name: String,
     items: Vec<Bookmark>,
@@ -31,7 +33,7 @@ impl BookmarksDialog {
             ui.heading(format!("Bookmarks — {}", self.account_name));
             ui.add_space(4.0);
             if self.items.is_empty() {
-                ui.weak("No bookmarks. Open a folder and press ☆ next to the path (Ctrl+D) to add one.");
+                ui.weak("No bookmarks. Open a folder and press the star next to the path (Ctrl+D) to add one.");
             }
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 egui::Grid::new("bookmarks_grid")
@@ -47,20 +49,20 @@ impl BookmarksDialog {
                             ui.label(RichText::new(b.location()).monospace());
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add_enabled(i > 0, egui::Button::new("↑"))
+                                    .add_enabled(i > 0, egui::Button::new(icons::ARROW_UP))
                                     .on_hover_text("Move up")
                                     .clicked()
                                 {
                                     moved = Some((i, i - 1));
                                 }
                                 if ui
-                                    .add_enabled(i < last, egui::Button::new("↓"))
+                                    .add_enabled(i < last, egui::Button::new(icons::ARROW_DOWN))
                                     .on_hover_text("Move down")
                                     .clicked()
                                 {
                                     moved = Some((i, i + 1));
                                 }
-                                if ui.button("✕").on_hover_text("Delete").clicked() {
+                                if ui.button(icons::X).on_hover_text("Delete").clicked() {
                                     removed = Some(i);
                                 }
                             });

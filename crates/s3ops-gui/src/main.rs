@@ -7,6 +7,7 @@ mod file_table;
 mod listing;
 mod options;
 mod tasks;
+mod theme;
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ fn main() -> eframe::Result {
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
         .expect("the bundled icon is a valid PNG");
+    let theme_choice = loaded.as_ref().map(|c| c.settings.general.theme).unwrap_or_default();
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("s3ops")
@@ -56,6 +58,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            theme::install(&ctx);
+            theme::apply(&ctx, theme_choice);
             let core = CoreHandle::start(Arc::new(move || ctx.request_repaint()), &journal_file)?;
             Ok(Box::new(app::App::new(core, store, loaded)))
         }),

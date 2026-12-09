@@ -8,6 +8,9 @@ use egui_extras::{Column, TableBuilder};
 use s3ops_core::format::{file_type, human_size, local_time};
 use s3ops_core::s3::{ObjectInfo, Page, child_name};
 
+use crate::theme;
+use crate::theme::icons;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKind {
     Parent,
@@ -296,7 +299,8 @@ impl FileTable {
         // Selectable text would swallow the row's clicks and double clicks.
         ui.style_mut().interaction.selectable_labels = false;
         let modifiers = ui.input(|i| i.modifiers);
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let weak_icon = ui.visuals().weak_text_color();
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
         let mut sort_clicked = None;
         let mut clicked = None;
         let mut opened = None;
@@ -312,15 +316,15 @@ impl FileTable {
             .column(Column::initial(100.0).at_least(60.0).clip(true))
             .column(Column::initial(150.0).at_least(100.0))
             .column(Column::remainder().at_least(90.0).clip(true))
-            .header(row_height + 4.0, |mut header| {
+            .header(row_height, |mut header| {
                 for (column, title) in COLUMNS {
                     header.col(|ui| {
                         let arrow = match self.sort {
-                            Some((c, true)) if c == column => " ⏶",
-                            Some((c, false)) if c == column => " ⏷",
-                            _ => "",
+                            Some((c, true)) if c == column => format!(" {}", icons::CARET_UP),
+                            Some((c, false)) if c == column => format!(" {}", icons::CARET_DOWN),
+                            _ => String::new(),
                         };
-                        let button = Button::new(RichText::new(format!("{title}{arrow}")).strong()).frame(false);
+                        let button = Button::new(theme::semibold(ui, format!("{title}{arrow}"))).frame(false);
                         if ui.add(button).on_hover_text("Sorts the current page only").clicked() {
                             sort_clicked = Some(column);
                         }
@@ -332,13 +336,20 @@ impl FileTable {
                     let index = self.visible[row.index()];
                     let r = &self.rows[index];
                     row.set_selected(self.selected.contains(&index));
-                    let icon = match r.kind {
-                        RowKind::Parent => "⬆",
-                        RowKind::Folder(_) => "📁",
-                        RowKind::File(_) => "📄",
+                    let glyph = match r.kind {
+                        RowKind::Parent => icons::ARROW_BEND_LEFT_UP,
+                        RowKind::Folder(_) => icons::FOLDER,
+                        RowKind::File(_) => icons::FILE,
+                    };
+                    let icon_color = match r.kind {
+                        RowKind::Folder(_) => theme::GOLD,
+                        _ => weak_icon,
                     };
                     row.col(|ui| {
-                        ui.label(format!("{icon} {}", r.name));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(glyph).color(icon_color));
+                            ui.label(&r.name);
+                        });
                     });
                     row.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(&r.size_text));

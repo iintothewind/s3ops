@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, Id, Modal, RichText, TextEdit};
-use s3ops_core::config::Settings;
+use eframe::egui::{self, Id, Modal, RichText, TextEdit};
+use s3ops_core::config::{Settings, ThemeChoice};
 use s3ops_core::transfer::{ConflictChoice, TaskKind};
 
-const ERROR: Color32 = Color32::from_rgb(220, 70, 60);
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -182,6 +182,7 @@ pub struct OptionsDialog {
     use_acceleration: bool,
     /// Empty = the OS Downloads directory.
     default_dir: String,
+    theme: ThemeChoice,
     pub save_error: Option<String>,
 }
 
@@ -202,6 +203,7 @@ impl OptionsDialog {
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default(),
+            theme: settings.general.theme,
             base: settings.clone(),
             save_error: None,
         }
@@ -218,6 +220,7 @@ impl OptionsDialog {
             }
         }
         s.upload.use_acceleration = self.use_acceleration;
+        s.general.theme = self.theme;
         let dir = self.default_dir.trim();
         s.download.default_dir = (!dir.is_empty()).then(|| PathBuf::from(dir));
         for issue in s.validate() {
@@ -240,7 +243,7 @@ impl OptionsDialog {
                     let invalid = FIELDS.iter().any(|f| f.0 == tab && issue(f.1).is_some())
                         || (tab == Tab::Download && issue("download.default_dir").is_some());
                     let text = if invalid {
-                        RichText::new(label).color(ERROR)
+                        RichText::new(label).color(theme::error(ui))
                     } else {
                         RichText::new(label)
                     };
@@ -259,18 +262,27 @@ impl OptionsDialog {
                         ui.label(field.2);
                         let mut edit = TextEdit::singleline(text).desired_width(120.0);
                         if issue(field.1).is_some() {
-                            edit = edit.text_color(ERROR);
+                            edit = edit.text_color(theme::error(ui));
                         }
                         let response = ui.add(edit);
                         match issue(field.1) {
                             Some(message) => {
                                 response.on_hover_text(message);
-                                ui.label(RichText::new(field.3).color(ERROR));
+                                ui.label(RichText::new(field.3).color(theme::error(ui)));
                             }
                             None => {
                                 ui.weak(field.3);
                             }
                         }
+                        ui.end_row();
+                    }
+                    if self.tab == Tab::General {
+                        ui.label("Theme");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.theme, ThemeChoice::System, "System");
+                            ui.radio_value(&mut self.theme, ThemeChoice::Light, "Light");
+                            ui.radio_value(&mut self.theme, ThemeChoice::Dark, "Dark");
+                        });
                         ui.end_row();
                     }
                     if self.tab == Tab::Upload {
@@ -285,7 +297,7 @@ impl OptionsDialog {
                             .hint_text("OS Downloads folder")
                             .desired_width(260.0);
                         if issue("download.default_dir").is_some() {
-                            edit = edit.text_color(ERROR);
+                            edit = edit.text_color(theme::error(ui));
                         }
                         ui.add(edit);
                         if ui.button("Browse…").clicked()
@@ -301,7 +313,7 @@ impl OptionsDialog {
             ui.add_space(6.0);
             ui.weak("Changes apply to files started after Save; running transfers keep their settings.");
             if let Some(e) = &self.save_error {
-                ui.label(RichText::new(e).color(ERROR));
+                ui.label(RichText::new(e).color(theme::error(ui)));
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -312,7 +324,7 @@ impl OptionsDialog {
                     action = Some(OptionsAction::Cancel);
                 }
                 if !bad.is_empty() {
-                    ui.label(RichText::new(format!("{} invalid value(s)", bad.len())).color(ERROR));
+                    ui.label(RichText::new(format!("{} invalid value(s)", bad.len())).color(theme::error(ui)));
                 }
             });
         });
