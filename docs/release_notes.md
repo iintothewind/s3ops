@@ -2,6 +2,21 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.5.0 — 2026-12-09
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.5.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.5.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icons; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.5.0-macos-aarch64.zip`: `s3ops.app` |
+
+### New
+
+- **New folder.** Right-click the empty space below the file list, or use the new toolbar button, to create a folder in the listed location. The name may be nested: `a/b/c` creates all missing levels (`mkdir -p` style, zero-byte folder markers only where needed). If the target already holds any object, nothing is written and the listing stays unchanged. Names accept letters (any script, so Chinese works), digits, `-`, `_` and `.`, with `/` separating levels; anything else — spaces, `?`, `%`, `#`, control characters, `.`/`..` segments — is refused in the dialog before a single request goes out.
+- **Rename.** Right-click → Rename… (or F2) renames one selected file or folder after asking for the new name. Files move server-side like Copy & Cut; folders move every object below them, so progress shows up in the task list and survives pauses/cancels the same way pastes do. Renaming to the current name is refused, as is a destination that already exists.
+
 ## v0.4.0 — 2026-12-09
 
 ### Downloads

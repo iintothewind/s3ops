@@ -5,7 +5,7 @@ use eframe::egui::{self, ComboBox, Id, Modal, RichText, TextEdit};
 use s3ops_core::config::{AWS_ENDPOINT, Account, AccountKind, Config, DEFAULT_REGION, SecretRef};
 use s3ops_core::events::ReqId;
 use s3ops_core::format::local_time;
-use s3ops_core::s3::{MAX_PRESIGN_SECS, PropValue, UrlInfo, UrlStatus};
+use s3ops_core::s3::{MAX_PRESIGN_SECS, PropValue, UrlInfo, UrlStatus, folder_key, renamed_key};
 use s3ops_core::secrets::Credentials;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -487,6 +487,114 @@ impl DeletePrompt {
             });
         });
         answer
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// New folder: a name, or a nested path `a/b/c`, below the listed folder.
+pub struct NewFolderDialog {
+    pub bucket: String,
+    pub prefix: String,
+    name: String,
+    error: Option<String>,
+    focused: bool,
+}
+
+pub enum NewFolderAction {
+    Create(String),
+    Cancel,
+}
+
+impl NewFolderDialog {
+    pub fn new(bucket: String, prefix: String) -> Self {
+        Self { bucket, prefix, name: String::new(), error: None, focused: false }
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context) -> Option<NewFolderAction> {
+        let mut action = None;
+        Modal::new(Id::unique("new_folder")).show(ctx, |ui| {
+            ui.heading("New folder");
+            ui.label(format!("Create in {}/{}", self.bucket, self.prefix));
+            let response = ui.add(
+                TextEdit::singleline(&mut self.name).hint_text("name or a/b/c").desired_width(320.0),
+            );
+            if !self.focused {
+                response.request_focus();
+                self.focused = true;
+            }
+            ui.weak("Letters, digits, - _ . — use / for nested folders.");
+            if let Some(error) = &self.error {
+                ui.label(RichText::new(error).color(theme::error(ui)));
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() || enter {
+                    // On a validation error the dialog stays open (App only closes on an action).
+                    match folder_key(&self.prefix, &self.name) {
+                        Ok(key) => action = Some(NewFolderAction::Create(key)),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(NewFolderAction::Cancel);
+                }
+            });
+        });
+        action
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// Rename one file or folder: `source` is its full key (folder prefixes end in `/`).
+pub struct RenameDialog {
+    pub bucket: String,
+    pub source: String,
+    name: String,
+    error: Option<String>,
+    focused: bool,
+}
+
+pub enum RenameAction {
+    Rename(String),
+    Cancel,
+}
+
+impl RenameDialog {
+    pub fn new(bucket: String, source: String, name: String) -> Self {
+        Self { bucket, source, name, error: None, focused: false }
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context) -> Option<RenameAction> {
+        let mut action = None;
+        Modal::new(Id::unique("rename_item")).show(ctx, |ui| {
+            ui.heading("Rename");
+            ui.weak(format!("{}/{}", self.bucket, self.source));
+            let response = ui.add(TextEdit::singleline(&mut self.name).hint_text("New name").desired_width(320.0));
+            if !self.focused {
+                response.request_focus();
+                self.focused = true;
+            }
+            if let Some(error) = &self.error {
+                ui.label(RichText::new(error).color(theme::error(ui)));
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                if ui.button("Rename").clicked() || enter {
+                    // On a validation error the dialog stays open (App only closes on an action).
+                    match renamed_key(&self.source, &self.name) {
+                        Ok(key) if key == self.source => self.error = Some("Enter a different name.".into()),
+                        Ok(_) => action = Some(RenameAction::Rename(self.name.trim().to_owned())),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(RenameAction::Cancel);
+                }
+            });
+        });
+        action
     }
 }
 

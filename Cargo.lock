@@ -4688,7 +4688,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s3ops-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "aws-sdk-s3",
@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "s3ops-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui-phosphor",

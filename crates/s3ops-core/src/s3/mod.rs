@@ -6,7 +6,7 @@ mod props;
 mod search;
 mod session;
 
-pub use keys::{child_name, parent_prefix, parse_location};
+pub use keys::{check_name, child_name, folder_key, parent_prefix, parse_location, renamed_key};
 pub use object::{MAX_PRESIGN_SECS, ObjectHead, UrlInfo, UrlStatus, encode_key, public_url};
 pub use props::PropValue;
 pub use search::{Matcher, SearchChunk};

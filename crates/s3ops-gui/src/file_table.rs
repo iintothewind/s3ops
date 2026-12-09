@@ -96,8 +96,8 @@ const COLUMNS: [(SortColumn, &str); 5] = [
 pub enum TableEvent {
     /// Double click: open the row (folder navigation, `..`).
     Open(RowKind),
-    /// Right click on a row; the selection was adjusted to include it first. Carries the
-    /// pointer position for the context menu.
+    /// Right click on a row (selection adjusted to include it) or on the empty space below the
+    /// rows (selection cleared); carries the pointer position for the context menu.
     Context(egui::Pos2),
 }
 
@@ -213,6 +213,14 @@ impl FileTable {
                 RowKind::File(key) => Some(key),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The selected row when it is exactly one file or folder (drives Rename).
+    pub fn sole_selection(&self) -> Option<RowKind> {
+        match (self.selected.len(), self.selected.first()) {
+            (1, Some(&i)) if !matches!(self.rows[i].kind, RowKind::Parent) => Some(self.rows[i].kind.clone()),
             _ => None,
         }
     }
@@ -374,6 +382,16 @@ impl FileTable {
                 });
             });
 
+        // Empty space below the rows (the table shrinks to its rows: egui_extras auto_shrink default).
+        let blank = ui.available_rect_before_wrap();
+        let mut blank_pos = None;
+        if blank.height() > 0.0 {
+            let response = ui.interact(blank, ui.scope_id().with("file_table_blank"), Sense::click());
+            if response.secondary_clicked() {
+                blank_pos = response.interact_pointer_pos();
+            }
+        }
+
         if let Some(column) = sort_clicked {
             let ascending = !matches!(self.sort, Some((c, true)) if c == column);
             self.sort = Some((column, ascending));
@@ -394,6 +412,12 @@ impl FileTable {
         {
             self.selected = BTreeSet::from([index]);
             self.anchor = Some(index);
+        }
+        // Right click on the empty space clears the selection (Copy/Cut/Delete go disabled), like Explorer.
+        if let Some(pos) = blank_pos {
+            self.selected.clear();
+            self.anchor = None;
+            return Some(TableEvent::Context(pos));
         }
         match (opened, right_clicked) {
             (_, Some((_, Some(pos)))) => Some(TableEvent::Context(pos)),

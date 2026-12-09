@@ -509,3 +509,50 @@ fn live_copy_move_and_delete() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+#[ignore = "needs AWS credentials in S3OPS_TEST_*; writes and deletes under s3ops-test/"]
+fn live_create_folder_markers() {
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region};
+
+    let bucket = env("S3OPS_TEST_BUCKET");
+    let prefix = format!("s3ops-test/{}/", uuid::Uuid::new_v4());
+    let key = format!("{prefix}a/b/");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = session();
+
+    // mkdir -p: both levels get zero-byte markers and show up as folders in a delimited listing.
+    assert_eq!(rt.block_on(s.create_folder(&bucket, &key)).unwrap(), true);
+    let page = rt.block_on(s.list_page(&bucket, &prefix, None, 100)).unwrap();
+    assert!(page.folders.contains(&format!("{prefix}a/")), "{:?}", page.folders);
+    // Idempotent: the target exists now (its own marker), so nothing is written again.
+    assert_eq!(rt.block_on(s.create_folder(&bucket, &key)).unwrap(), false);
+
+    let result: std::thread::Result<()> = std::panic::catch_unwind(|| {
+        rt.block_on(async {
+            // Cleanup through the SDK: only keys under our unique prefix are touched.
+            let sdk = aws_sdk_s3::Client::from_conf(
+                aws_sdk_s3::Config::builder()
+                    .behavior_version(BehaviorVersion::latest())
+                    .region(Region::new(env("S3OPS_TEST_REGION")))
+                    .credentials_provider(SdkCredentials::new(
+                        env("S3OPS_TEST_ACCESS_KEY"),
+                        env("S3OPS_TEST_SECRET_KEY"),
+                        None,
+                        None,
+                        "test",
+                    ))
+                    .build(),
+            );
+            for level in [&key, &format!("{prefix}a/")] {
+                sdk.delete_object().bucket(&bucket).key(level).send().await.unwrap();
+            }
+        });
+    });
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

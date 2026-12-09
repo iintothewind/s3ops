@@ -100,6 +100,11 @@ pub enum Command {
         bucket: String,
         keys: Vec<String>,
     },
+    /// Create folder `key` (ends in `/`, built by `s3::folder_key`) and missing ancestors; answered by `FolderCreated`.
+    CreateFolder { bucket: String, key: String },
+    /// Rename item `key` (object or folder prefix ending in `/`) to the single-segment name `name`
+    /// (`s3::renamed_key`); a server-side move of every object involved. Answered by `Renamed`.
+    Rename { bucket: String, key: String, name: String },
     /// Answer to `Event::ConflictPrompt` (TRF-9); `apply_all` answers the rest of its batch.
     ResolveConflict {
         prompt_id: u64,
@@ -192,6 +197,10 @@ pub enum Event {
         error: Option<String>,
     },
     TasksRemoved(Vec<TaskId>),
+    /// `Ok(true)` = created, `Ok(false)` = already existed (nothing written).
+    FolderCreated { bucket: String, key: String, result: Result<bool, String> },
+    /// `key` renamed; on success the move tasks run in the transfer manager and refresh the listing.
+    Renamed { bucket: String, key: String, result: Result<(), String> },
     Log {
         level: LogLevel,
         message: String,

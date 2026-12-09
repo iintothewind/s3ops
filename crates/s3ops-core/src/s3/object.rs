@@ -128,6 +128,47 @@ fn http_error(e: reqwest::Error) -> CoreError {
 }
 
 impl S3Session {
+    /// First object at or below `prefix`, as `(key, size)`; `None` when nothing exists there.
+    /// Callers checking one exact key must compare the returned key: a longer key (`x.txt.bak`)
+    /// sorts after its prefix (`x.txt`), so an existing exact key is always the first hit.
+    pub async fn first_object(&self, bucket: &str, prefix: &str) -> Result<Option<(String, u64)>> {
+        let client = self.bucket_client(bucket).await?;
+        let out = client.list_objects_v2().bucket(bucket).prefix(prefix).max_keys(1).send().await.map_err(s3_error)?;
+        Ok(out.contents().first().map(|o| (o.key().unwrap_or_default().to_owned(), o.size().unwrap_or(0).max(0) as u64)))
+    }
+
+    /// Creates folder `key` (ends in `/`) like `mkdir -p`: a zero-byte marker for `key` and for each
+    /// ancestor folder with no object below it yet. Nothing is written when the key already
+    /// exists — meaning any object at or below its prefix, a marker included — because such an
+    /// ancestor necessarily has objects under it too.
+    pub async fn create_folder(&self, bucket: &str, key: &str) -> Result<bool> {
+        // `p/a/b/` → ["p/", "p/a/", "p/a/b/"] (each level including its trailing slash).
+        let levels: Vec<&str> = key.match_indices('/').map(|(i, _)| &key[..=i]).collect();
+        let mut missing = Vec::new();
+        for level in levels.iter().rev() {
+            if self.first_object(bucket, level).await?.is_some() {
+                break; // this level has objects below it (it or a deeper child); ancestors likewise
+            }
+            missing.push(*level);
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let client = self.bucket_client(bucket).await?;
+        for level in missing.iter().rev() {
+            client
+                .put_object()
+                .bucket(bucket)
+                .key(*level)
+                .content_length(0)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b""))
+                .send()
+                .await
+                .map_err(s3_error)?;
+        }
+        Ok(true)
+    }
+
     /// HeadObject through a presigned request so the raw response headers are available.
     pub async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectHead> {
         let region = self.bucket_region(bucket).await?;

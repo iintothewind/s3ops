@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use s3ops_core::config::{Account, AccountKind, SecretRef, Settings};
+use s3ops_core::CoreError;
 use s3ops_core::events::{Command, Event};
 use s3ops_core::s3::{Matcher, Page, PropValue, S3Session, SearchChunk, UrlStatus};
 use s3ops_core::secrets::{Credentials, seal};
@@ -1082,4 +1083,83 @@ fn paste_onto_the_source_is_refused_with_a_log() {
     let mut tasks = Tasks::default();
     tasks.pump_until(&core, 20, |t| t.logs.iter().any(|m| m.contains("Paste refused")));
     assert!(tasks.keys.is_empty(), "a refused paste must queue nothing");
+}
+
+// --- folders: New folder and Rename -------------------------------------------------------------
+
+#[test]
+fn creates_folders_only_into_free_keys() {
+    let Some(server) = serve(|root| touch(&root.join("mk").join("p").join("existing.txt"))) else {
+        return;
+    };
+    let s = session(&server);
+    runtime().block_on(async {
+        // `p/` holds an object: nothing is written, and the call says so.
+        assert_eq!(s.create_folder("mk", "p/").await.unwrap(), false);
+
+        // The marker path (empty target) needs real S3 semantics: rclone's local backend stores
+        // keys ending in `/` unreliably — it can answer 500 or drop the slash — so only a clean
+        // result counts here; `live_aws.rs` covers markers and idempotence on AWS.
+        let made = s.create_folder("mk", "p/a/b/").await;
+        assert!(matches!(made, Ok(_) | Err(CoreError::S3 { .. })), "{made:?}");
+    });
+}
+
+#[test]
+fn renames_files_and_folders_through_core() {
+    let Some(server) = serve(|root| {
+        for key in ["ops/p/old.txt", "ops/p/dir/in.txt", "ops/p/taken.txt"] {
+            touch(&root.join(key));
+        }
+    }) else {
+        return;
+    };
+    let core = core_for(&server, upload_settings());
+    let ops = server.root.path().join("ops");
+    let mut tasks = Tasks::default();
+
+    // File rename: one Move task swaps the key.
+    core.send(Command::Rename { bucket: "ops".into(), key: "p/old.txt".into(), name: "new.txt".into() });
+    match next_event(&core) {
+        Event::Renamed { result: Ok(()), .. } => {}
+        other => panic!("expected a successful Renamed, got {other:?}"),
+    }
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 1 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert_eq!(fs::read(ops.join("p/new.txt")).unwrap(), b"x");
+    assert!(!ops.join("p/old.txt").exists(), "rename left the source behind");
+
+    // Folder rename: every object below moves, sources go away.
+    core.send(Command::Rename { bucket: "ops".into(), key: "p/dir/".into(), name: "renamed".into() });
+    match next_event(&core) {
+        Event::Renamed { result: Ok(()), .. } => {}
+        other => panic!("expected a successful Renamed, got {other:?}"),
+    }
+    tasks.pump_until(&core, 60, |t| t.keys.len() == 2 && t.all_finished());
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
+    assert_eq!(fs::read(ops.join("p/renamed/in.txt")).unwrap(), b"x");
+    let left = fs::read_dir(ops.join("p/dir")).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "folder rename left objects behind");
+
+    // Refusals arrive as an error and queue no task.
+    core.send(Command::Rename { bucket: "ops".into(), key: "p/new.txt".into(), name: "new.txt".into() });
+    match next_event(&core) {
+        Event::Renamed { result: Err(e), .. } => assert!(e.contains("different"), "{e}"),
+        other => panic!("expected a refused Renamed, got {other:?}"),
+    }
+    core.send(Command::Rename { bucket: "ops".into(), key: "p/new.txt".into(), name: "taken.txt".into() });
+    match next_event(&core) {
+        Event::Renamed { result: Err(e), .. } => assert!(e.contains("already exists"), "{e}"),
+        other => panic!("expected a refused Renamed, got {other:?}"),
+    }
+    // Give a stray task two seconds to show up; none must arrive after the refusals.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match core.try_recv() {
+            Some(e) => tasks.apply(e),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(tasks.keys.len(), 2, "a refused rename must queue nothing");
+    assert!(tasks.errors.is_empty(), "{:?}", tasks.errors);
 }

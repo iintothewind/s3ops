@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{Account, SecretRef, Settings};
 use crate::events::{Command, Event, ReqId};
-use crate::s3::{Matcher, S3Session};
+use crate::s3::{Matcher, S3Session, renamed_key};
 use crate::secrets::{Credentials, load_credentials};
 use crate::transfer::{
     CopyEntry, DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, copy_blocker, copy_target,
@@ -149,9 +149,73 @@ fn failure(event: &Event) -> Option<String> {
         Event::WebUrls { result: Err(e), .. } => ("Web URLs", e),
         Event::Presigned { result: Err(e), .. } => ("Presign", e),
         Event::ConnectionTested { result: Err(e), .. } => ("Test connection", e),
+        Event::FolderCreated { result: Err(e), .. } => ("Create folder", e),
+        Event::Renamed { result: Err(e), .. } => ("Rename", e),
         _ => return None,
     };
     Some(format!("{what} failed: {error}"))
+}
+
+/// Rename is a server-side Move of every object involved (one for a file, all below the prefix
+/// for a folder); each copy task deletes its own source. Refused when the destination name is
+/// unchanged or taken, or the source holds no objects. A failure after some folders' pages were
+/// queued leaves those moves running (as with Copy & Paste).
+async fn rename_item(
+    session: Arc<S3Session>,
+    transfers: ManagerHandle,
+    bucket: &str,
+    key: &str,
+    name: &str,
+) -> std::result::Result<(), String> {
+    let new_key = renamed_key(key, name)?;
+    if new_key == key {
+        return Err("Enter a different name.".into());
+    }
+    let folder = key.ends_with('/');
+    // Refuse to clobber: an exact object for files (see `first_object`), anything below for folders.
+    if let Some((k, _)) = session.first_object(bucket, &new_key).await.map_err(|e| e.to_string())?
+        && (folder || k == new_key)
+    {
+        return Err(format!("{bucket}/{new_key} already exists."));
+    }
+    if folder {
+        let mut moved = 0usize;
+        session
+            .list_flat(bucket, key, |objects, _| {
+                let entries: Vec<CopyEntry> = objects
+                    .iter()
+                    .filter_map(|o| {
+                        o.key().map(|k| CopyEntry {
+                            dest_key: format!("{new_key}{}", k.strip_prefix(key).unwrap_or(k)),
+                            key: k.to_owned(),
+                            size: o.size().unwrap_or(0).max(0) as u64,
+                        })
+                    })
+                    .collect();
+                moved += entries.len();
+                if !entries.is_empty() {
+                    transfers.send(Msg::EnqueueCopies { session: session.clone(), bucket: bucket.to_owned(), entries, as_move: true });
+                }
+                true
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if moved == 0 {
+            return Err(format!("Nothing to rename: {bucket}/{key} has no objects."));
+        }
+    } else {
+        let size = match session.first_object(bucket, key).await.map_err(|e| e.to_string())? {
+            Some((k, s)) if k == key => s,
+            _ => return Err(format!("{bucket}/{key} no longer exists.")),
+        };
+        transfers.send(Msg::EnqueueCopies {
+            session,
+            bucket: bucket.to_owned(),
+            entries: vec![CopyEntry { key: key.to_owned(), dest_key: new_key, size }],
+            as_move: true,
+        });
+    }
+    Ok(())
 }
 
 struct Dispatcher {
@@ -469,6 +533,31 @@ impl Dispatcher {
                 if !keys.is_empty() {
                     self.transfers.send(Msg::EnqueueDeletes { session, bucket, keys });
                 }
+            }
+            Command::CreateFolder { bucket, key } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::FolderCreated { bucket, key, result: Err("no active account".into()) });
+                    return;
+                };
+                let emitter = self.emitter.clone();
+                tokio::spawn(async move {
+                    let result = session.create_folder(&bucket, &key).await.map_err(|e| e.to_string());
+                    if result == Ok(true) {
+                        emitter.emit(Event::Log { level: LogLevel::Info, message: format!("Created folder {bucket}/{key}") });
+                    }
+                    emitter.emit(Event::FolderCreated { bucket, key, result });
+                });
+            }
+            Command::Rename { bucket, key, name } => {
+                let Some(session) = self.session.clone() else {
+                    self.emitter.emit(Event::Renamed { bucket, key, result: Err("no active account".into()) });
+                    return;
+                };
+                let (emitter, transfers) = (self.emitter.clone(), self.transfers.clone());
+                tokio::spawn(async move {
+                    let result = rename_item(session, transfers, &bucket, &key, &name).await;
+                    emitter.emit(Event::Renamed { bucket, key, result });
+                });
             }
             Command::ResolveConflict {
                 prompt_id,

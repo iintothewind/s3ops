@@ -16,6 +16,71 @@ pub fn parent_prefix(prefix: &str) -> &str {
     }
 }
 
+/// S3 caps object keys at 1024 bytes (UTF-8).
+const MAX_KEY_BYTES: usize = 1024;
+
+/// First character of a name segment outside letters, digits, `-`, `_` and `.`.
+fn awkward(s: &str) -> Option<char> {
+    s.chars().find(|&c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+}
+
+const BAD_CHAR_MSG: &str = "is not allowed in names: use letters, digits, - _ . and / between levels.";
+
+/// Folder key for the New folder input `input` below `prefix` (ends in `/` or is empty):
+/// `a/b/c` under `p/` → `p/a/b/c/`. The input is trimmed; empty segments (leading, trailing,
+/// doubled `/`) are dropped. Each segment may only hold letters, digits, `-`, `_`, `.` so keys
+/// stay readable in URLs; `.` and `..` are refused.
+pub fn folder_key(prefix: &str, input: &str) -> Result<String, String> {
+    let segments: Vec<&str> = input.trim().split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return Err("Enter a folder name.".into());
+    }
+    for s in &segments {
+        if *s == "." || *s == ".." {
+            return Err(format!("“{s}” is not a valid folder name."));
+        }
+        if let Some(c) = awkward(s) {
+            return Err(format!("“{c}” {BAD_CHAR_MSG}"));
+        }
+    }
+    let key = format!("{prefix}{}/", segments.join("/"));
+    if key.len() > MAX_KEY_BYTES {
+        return Err(format!("Folder path is too long: {} bytes, S3 allows {MAX_KEY_BYTES}.", key.len()));
+    }
+    Ok(key)
+}
+
+/// A single rename target name: trimmed, no `/`, not `.`/`..`, same allowed characters as one
+/// [`folder_key`] segment. Returned as owned text.
+pub fn check_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a new name.".into());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("“{name}” is not a valid name."));
+    }
+    if let Some(c) = awkward(name) {
+        return Err(format!("“{c}” {BAD_CHAR_MSG}"));
+    }
+    Ok(name.to_owned())
+}
+
+/// New key when `source` (an object key or, ending in `/`, a folder prefix) is renamed to the
+/// single-segment `name`: parent and trailing slash are kept. `p/a/c.txt` → `p/a/{name}`,
+/// `p/a/` → `p/{name}/`. Validated by [`check_name`].
+pub fn renamed_key(source: &str, name: &str) -> Result<String, String> {
+    let name = check_name(name)?;
+    let folder = source.ends_with('/');
+    // Parent = everything up to and including the last `/` of the part before the trailing slash.
+    let base = if folder && source.len() > 1 { &source[..source.len() - 1] } else { source };
+    let parent = match base.rfind('/') {
+        Some(i) => &base[..=i],
+        None => "",
+    };
+    Ok(format!("{parent}{name}{}", if folder { "/" } else { "" }))
+}
+
 /// Parses path-bar text `bucket/some/prefix` into `(bucket, prefix)`; the prefix is
 /// normalized to end with `/` (or be empty). Returns `None` without a bucket name.
 pub fn parse_location(text: &str) -> Option<(String, String)> {
@@ -47,6 +112,28 @@ mod tests {
         assert_eq!(parent_prefix("a/b/"), "a/");
         assert_eq!(parent_prefix("a/"), "");
         assert_eq!(parent_prefix(""), "");
+    }
+
+    #[test]
+    fn folder_keys() {
+        assert_eq!(folder_key("p/", "a"), Ok("p/a/".into()));
+        assert_eq!(folder_key("p/", " a/b//c/ "), Ok("p/a/b/c/".into()));
+        assert_eq!(folder_key("", "视频-1_v.2"), Ok("视频-1_v.2/".into()));
+        for bad in ["  ", "/", ".", "..", "a/../b", "a b", "a?b", "a#b", "a%20", "a\\b", "a&b", "a+b", "a~b", "a(1)"] {
+            assert!(folder_key("p/", bad).is_err(), "{bad:?} should be refused");
+        }
+        assert!(folder_key("", &"a".repeat(1100)).is_err());
+    }
+
+    #[test]
+    fn rename_targets() {
+        assert_eq!(renamed_key("p/a/c.txt", "d.txt"), Ok("p/a/d.txt".into()));
+        assert_eq!(renamed_key("c.txt", " d "), Ok("d".into())); // trimmed, root-level file
+        assert_eq!(renamed_key("p/a/", "b"), Ok("p/b/".into()));
+        assert_eq!(renamed_key("a/", "b"), Ok("b/".into()));
+        for bad in ["  ", ".", "..", "a/b", "a b"] {
+            assert!(renamed_key("p/x.txt", bad).is_err(), "{bad:?} should be refused");
+        }
     }
 
     #[test]

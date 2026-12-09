@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::bookmarks::{BookmarksAction, BookmarksDialog};
 use crate::dialogs::{
     BucketPropsDialog, ConfirmDelete, DeletePrompt, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock,
-    UnlockAction, WebUrlRow, WebUrlsAction, WebUrlsDialog, url_access_label,
+    UnlockAction, WebUrlRow, WebUrlsAction, WebUrlsDialog, NewFolderAction, NewFolderDialog, RenameAction,
+    RenameDialog, url_access_label,
 };
 use crate::file_table::{FileTable, RowKind, TableEvent};
 use crate::listing::PagedListing;
@@ -63,6 +64,8 @@ struct Dialogs {
     conflict: Option<ConflictDialog>,
     bookmarks: Option<BookmarksDialog>,
     delete_prompt: Option<DeletePrompt>,
+    new_folder: Option<NewFolderDialog>,
+    rename: Option<RenameDialog>,
 }
 
 impl Dialogs {
@@ -77,6 +80,8 @@ impl Dialogs {
             || self.conflict.is_some()
             || self.bookmarks.is_some()
             || self.delete_prompt.is_some()
+            || self.new_folder.is_some()
+            || self.rename.is_some()
     }
 }
 
@@ -115,9 +120,11 @@ struct Clipboard {
 /// Actions of the file table's right-click context menu.
 #[derive(Clone, Copy, PartialEq)]
 enum MenuAction {
+    NewFolder,
     Paste,
     Copy,
     Cut,
+    Rename,
     Delete,
 }
 
@@ -784,10 +791,36 @@ impl App {
         self.context_at = None;
     }
 
+    /// Opens the New folder dialog for the listed folder.
+    fn ask_new_folder(&mut self) {
+        self.context_at = None;
+        let Some(l) = &self.listing else { return };
+        self.dialogs.new_folder = Some(NewFolderDialog::new(l.bucket.clone(), l.prefix.clone()));
+    }
+
+    /// Opens the Rename dialog for the single selected file or folder.
+    fn ask_rename(&mut self) {
+        self.context_at = None;
+        let Some(sole) = self.table.sole_selection() else {
+            self.message = Some("Select one file or folder to rename.".into());
+            return;
+        };
+        let source = match sole {
+            RowKind::Folder(prefix) => prefix,
+            RowKind::File(key) => key,
+            RowKind::Parent => return,
+        };
+        // Prefill with the display name: the last segment (folder keys keep no trailing slash).
+        let trimmed = source.trim_end_matches('/');
+        let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
+        self.dialogs.rename = Some(RenameDialog::new(self.listing.as_ref().map(|l| l.bucket.clone()).unwrap_or_default(), source, name));
+    }
+
     /// Right-click menu over the file table (DEL/CUT/PASTE), open at `context_at`.
     fn context_menu(&mut self, ctx: &egui::Context) {
         let Some(pos) = self.context_at else { return };
         let has_sel = self.table.has_selection();
+        let sole_sel = self.table.sole_selection().is_some();
         let listing_bucket = self.listing.as_ref().map(|l| l.bucket.clone());
         let paste_enabled = match (&self.clipboard, &listing_bucket) {
             (Some(c), Some(b)) => c.bucket == *b,
@@ -804,6 +837,15 @@ impl App {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let listing_open = listing_bucket.is_some();
+                    if ui
+                        .add_enabled(listing_open, egui::Button::new(format!("{} New folder…", icons::FOLDER_PLUS)))
+                        .on_hover_text("Create a folder here; a/b/c creates nested folders")
+                        .clicked()
+                    {
+                        action = Some(MenuAction::NewFolder);
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(paste_enabled, egui::Button::new(format!("{} Paste", icons::CLIPBOARD)))
                         .on_hover_text(paste_tip)
@@ -828,6 +870,14 @@ impl App {
                     {
                         action = Some(MenuAction::Cut);
                     }
+                    let rename_tip = ctx.format_shortcut(&shortcut(Modifiers::NONE, Key::F2));
+                    if ui
+                        .add_enabled(sole_sel, egui::Button::new(format!("{} Rename…", icons::PENCIL)))
+                        .on_hover_text(&rename_tip)
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Rename);
+                    }
                     let delete_tip = ctx.format_shortcut(&shortcut(Modifiers::NONE, Key::Delete));
                     if ui
                         .add_enabled(has_sel, egui::Button::new(format!("{} Delete…", icons::TRASH)))
@@ -840,9 +890,11 @@ impl App {
             });
         match action {
             // These clear `context_at` themselves.
+            Some(MenuAction::NewFolder) => self.ask_new_folder(),
             Some(MenuAction::Paste) => self.paste(),
             Some(MenuAction::Copy) => self.copy_selection(false),
             Some(MenuAction::Cut) => self.copy_selection(true),
+            Some(MenuAction::Rename) => self.ask_rename(),
             Some(MenuAction::Delete) => self.ask_delete(),
             None => {}
         }
@@ -984,6 +1036,23 @@ impl App {
                     }
                 }
                 Event::TasksRemoved(ids) => self.tasks.removed(&ids),
+                Event::FolderCreated { bucket, key, result } => match result {
+                    Ok(true) => {
+                        if self.search.results.is_none()
+                            && self.listing.as_ref().is_some_and(|l| l.bucket == bucket && key.starts_with(&l.prefix))
+                        {
+                            self.refresh_listing();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => self.message = Some(format!("Cannot create folder {key}: {e}")),
+                },
+                Event::Renamed { result, .. } => {
+                    // Success: the move tasks refresh the listing via `affects_listing`.
+                    if let Err(e) = result {
+                        self.message = Some(format!("Rename failed: {e}"));
+                    }
+                }
                 Event::Log { level, message } => {
                     let secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1073,6 +1142,9 @@ impl App {
         if consume(shortcut(Modifiers::NONE, Key::Delete)) {
             self.ask_delete();
         }
+        if consume(shortcut(Modifiers::NONE, Key::F2)) {
+            self.ask_rename();
+        }
     }
 
     // --- views ---------------------------------------------------------------------------------
@@ -1103,6 +1175,7 @@ impl App {
         let mut picked: Option<Vec<PathBuf>> = None;
         let (mut download, mut copy, mut cut, mut paste, mut delete) = (false, false, false, false, false);
         let (mut refresh, mut web_urls, mut props, mut options) = (false, false, false, false);
+        let mut new_folder = false;
 
         ui.horizontal(|ui| {
             ui.add_enabled_ui(listing_open, |ui| {
@@ -1115,6 +1188,13 @@ impl App {
                     }
                 });
             });
+            if ui
+                .add_enabled(listing_open, egui::Button::new(format!("{} New folder", icons::FOLDER_PLUS)))
+                .on_hover_text("Create a folder here; a/b/c creates nested folders")
+                .clicked()
+            {
+                new_folder = true;
+            }
             if ui
                 .add_enabled(has_sel, egui::Button::new(format!("{} Download", icons::DOWNLOAD_SIMPLE)))
                 .on_hover_text("Download the selection to a folder")
@@ -1183,6 +1263,9 @@ impl App {
 
         if let Some(paths) = picked {
             self.enqueue_uploads(paths);
+        }
+        if new_folder {
+            self.ask_new_folder();
         }
         if download {
             self.download_selection();
@@ -1863,6 +1946,29 @@ impl App {
                 choice,
                 apply_all,
             });
+        }
+        if let Some(dialog) = self.dialogs.new_folder.as_mut() {
+            match dialog.ui(ctx) {
+                Some(NewFolderAction::Create(key)) => {
+                    let bucket = dialog.bucket.clone();
+                    self.dialogs.new_folder = None;
+                    self.core.send(Command::CreateFolder { bucket, key });
+                }
+                Some(NewFolderAction::Cancel) => self.dialogs.new_folder = None,
+                None => {}
+            }
+        }
+        if let Some(dialog) = self.dialogs.rename.as_mut() {
+            match dialog.ui(ctx) {
+                Some(RenameAction::Rename(name)) => {
+                    let bucket = dialog.bucket.clone();
+                    let key = dialog.source.clone();
+                    self.dialogs.rename = None;
+                    self.core.send(Command::Rename { bucket, key, name });
+                }
+                Some(RenameAction::Cancel) => self.dialogs.rename = None,
+                None => {}
+            }
         }
         if let Some(prompt) = self.dialogs.delete_prompt.clone() {
             match prompt.ui(ctx) {
