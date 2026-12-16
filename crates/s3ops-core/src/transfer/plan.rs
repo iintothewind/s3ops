@@ -212,7 +212,7 @@ mod tests {
     fn part_sizes() {
         assert_eq!(part_size(100 * MIB, 8), 8 * MIB);
         assert_eq!(part_size(100 * MIB, 5), 5 * MIB);
-        // 5 TiB at the 8 MiB default must be raised so that parts <= 10000.
+        // 5 TiB at 8 MiB parts must be raised so that parts <= 10000.
         let five_tib = 5 * (1u64 << 40);
         let size = part_size(five_tib, 8);
         assert_eq!(size % MIB, 0);

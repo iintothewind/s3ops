@@ -92,7 +92,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
 
 - **TRF-1 Unified task queue** (Tasks tab). Columns: Task, Size, %, Progress bar, Status, Speed, ETA. Filter tabs: Running / Queued / Stopped / Failed / Completed / All. Per-task Pause / Resume / Cancel / Retry; global Start All / Stop All / Cancel All / Clear completed. AC: each control changes task state as labeled.
 - **TRF-2 Parallel upload.** N files upload concurrently; N configurable via SET-1 (`upload.concurrent_files`, default 4). AC: with N=4 and 10 queued files, exactly 4 are Running.
-- **TRF-3 Accelerated upload.** Files ≥ the multipart threshold (`upload.multipart_threshold_mib`, default 16 MiB, configurable via SET-1) use multipart upload with M concurrent parts per file (`upload.parts_per_file`, default 4, configurable via SET-1). Part size = max(`upload.part_size_mib` (default 8 MiB), ceil(size / 10000) rounded up to a whole MiB). If the account option "Use Transfer Acceleration" (or `upload.use_acceleration` when the account does not set it) is on and the bucket's accelerate status is `Enabled`, requests go to `<bucket>.s3-accelerate.amazonaws.com`; otherwise a warning is written to the Event log and the normal endpoint is used. AC: a 5 TiB object plans ≤ 10000 parts.
+- **TRF-3 Accelerated upload.** Files ≥ the multipart threshold (`upload.multipart_threshold_mib`, default 16 MiB, configurable via SET-1) use multipart upload with M concurrent parts per file (`upload.parts_per_file`, default 4, configurable via SET-1). Part size = max(`upload.part_size_mib` (default 5 MiB), ceil(size / 10000) rounded up to a whole MiB). If the account option "Use Transfer Acceleration" (or `upload.use_acceleration` when the account does not set it) is on and the bucket's accelerate status is `Enabled`, requests go to `<bucket>.s3-accelerate.amazonaws.com`; otherwise a warning is written to the Event log and the normal endpoint is used. AC: a 5 TiB object plans ≤ 10000 parts.
 - **TRF-4 Download queue.** N files download concurrently (`download.concurrent_files`, default 3, configurable via SET-1); others wait Queued in FIFO order.
 - **TRF-5 Multi-threaded download.** Objects ≥ `download.multithread_threshold_mib` (default 16 MiB) are split into ranged GETs of `download.chunk_size_mib` (default 8 MiB) with K concurrent ranges per file (`download.ranges_per_file`, default 4); all configurable via SET-1.
 - **TRF-6 Resumable download.** Pause, app crash or network failure keeps partial data; Cancel discards it (Retry starts from zero). On Resume — or at next app start, where unfinished tasks are restored in Paused state — only missing chunks are fetched. If the remote object's ETag or size changed, the partial file is discarded and the download restarts from zero (logged). AC: killing the app mid-download and resuming yields a file with the same SHA-256 as the object.
@@ -111,7 +111,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
   | `upload.concurrent_files` | 4 | 1–32 |
   | `upload.parts_per_file` | 4 | 1–32 |
   | `upload.multipart_threshold_mib` | 16 | 5–5120 |
-  | `upload.part_size_mib` | 8 | 5–5120 (auto-raised so parts ≤ 10000) |
+  | `upload.part_size_mib` | 5 | 5–5120 (auto-raised so parts ≤ 10000) |
   | `upload.use_acceleration` | false (global default; account flag overrides when set) | bool |
   | `download.concurrent_files` | 3 | 1–32 |
   | `download.ranges_per_file` | 4 | 1–32 |

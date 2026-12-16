@@ -138,7 +138,7 @@ impl Default for UploadSettings {
             concurrent_files: 4,
             parts_per_file: 4,
             multipart_threshold_mib: 16,
-            part_size_mib: 8,
+            part_size_mib: 5,
             use_acceleration: false,
         }
     }
