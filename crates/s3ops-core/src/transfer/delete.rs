@@ -73,7 +73,7 @@ impl Deletion {
                         req = req.continuation_token(t);
                     }
                     req.send()
-                }, || {}) => r,
+                }, |_| {}) => r,
             };
             let listing = listed?;
             // Folder markers are ordinary objects here; deleting them is what makes the folder empty.
@@ -126,7 +126,7 @@ impl Deletion {
             let bucket = self.task.bucket.clone();
             match tokio::select! {
                 () = self.cancel.cancelled() => return Err(Failure::Cancelled),
-                r = retry_sdk(net, move || client.delete_objects().bucket(&bucket).delete(delete.clone()).send(), || {}) => r,
+                r = retry_sdk(net, move || client.delete_objects().bucket(&bucket).delete(delete.clone()).send(), |_| {}) => r,
             } {
                 Ok(out) => {
                     let errors = out.errors();
@@ -173,7 +173,7 @@ impl Deletion {
                 with_retry(
                     &net_settings,
                     || part_client.delete_object().bucket(&bucket).key(&key).send(),
-                    || {},
+                    |_| {},
                 )
                 .await
                 .map(drop)
@@ -209,7 +209,7 @@ impl Deletion {
         let delete = with_retry(
             net,
             move || client.delete_object().bucket(&bucket).key(&key).send(),
-            || {},
+            |_| {},
         );
         tokio::select! {
             () = self.cancel.cancelled() => return Err(Failure::Cancelled),

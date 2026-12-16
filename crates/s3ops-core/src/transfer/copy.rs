@@ -63,7 +63,7 @@ impl ObjectCopy {
                         .copy_source(&source)
                         .send()
                 },
-                || {},
+                |_| {},
             );
             tokio::select! {
                 () = self.cancel.cancelled() => return Err(Failure::Cancelled),
@@ -115,7 +115,7 @@ impl ObjectCopy {
                     .key(&self.task.key)
                     .send()
             },
-            || {},
+            |_| {},
         )
         .await?;
         let meta = SourceMeta {
@@ -144,7 +144,7 @@ impl ObjectCopy {
                     .set_metadata(Some(meta.metadata.clone()))
                     .send()
             },
-            || {},
+            |_| {},
         )
         .await?;
         let upload_id = created
@@ -198,7 +198,7 @@ impl ObjectCopy {
                             .upload_id(&upload_id)
                             .send()
                     },
-                    || {},
+                    |_| {},
                 )
                 .await?;
                 progress.fetch_add(len, Ordering::Relaxed);
@@ -233,7 +233,7 @@ impl ObjectCopy {
                     .key(&self.task.key)
                     .send()
             },
-            || {},
+            |_| {},
         );
         tokio::select! {
             () = self.cancel.cancelled() => return Err(Failure::Cancelled),

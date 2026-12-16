@@ -382,6 +382,14 @@ pub(crate) fn s3_error<E>(err: SdkError<E>) -> CoreError
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {
+    describe(&err)
+}
+
+/// `s3_error` without taking the error, for callers that keep it (e.g. to retry).
+pub(crate) fn describe<E>(err: &SdkError<E>) -> CoreError
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
     match err.code() {
         Some(code) => CoreError::S3 {
             code: Some(code.to_owned()),
@@ -389,7 +397,7 @@ where
         },
         None => CoreError::S3 {
             code: None,
-            message: shorten(DisplayErrorContext(&err).to_string()),
+            message: shorten(DisplayErrorContext(err).to_string()),
         },
     }
 }

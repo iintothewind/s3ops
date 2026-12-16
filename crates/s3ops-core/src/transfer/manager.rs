@@ -749,7 +749,7 @@ impl Manager {
                         progress: entry.progress.clone(),
                         limiter,
                         cancel: token,
-                        warn,
+                        warn: warn.into(),
                         conflicts,
                     };
                     tokio::spawn(async move {

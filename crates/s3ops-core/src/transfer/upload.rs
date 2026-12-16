@@ -30,7 +30,7 @@ pub(super) struct Upload {
     pub progress: Arc<AtomicU64>,
     pub limiter: Option<Arc<RateLimiter>>,
     pub cancel: CancellationToken,
-    pub warn: Box<dyn Fn(String) + Send + Sync>,
+    pub warn: Arc<dyn Fn(String) + Send + Sync>,
     pub conflicts: Conflicts,
 }
 
@@ -69,7 +69,10 @@ impl Upload {
                         .disable_payload_signing()
                         .send()
                 },
-                || tracker.rollback(),
+                |note| {
+                    tracker.rollback();
+                    (self.warn)(format!("PutObject failed: {note}"));
+                },
             );
             tokio::select! {
                 () = self.cancel.cancelled() => Err(Failure::Cancelled),
@@ -119,7 +122,7 @@ impl Upload {
                     .checksum_algorithm(ChecksumAlgorithm::Crc32)
                     .send()
             },
-            || {},
+            |note| (self.warn)(format!("CreateMultipartUpload failed: {note}")),
         )
         .await?;
         let upload_id = created
@@ -149,9 +152,11 @@ impl Upload {
         upload_id: &str,
     ) -> Result<Vec<CompletedPart>, Failure> {
         let size = part_size(self.task.size, settings.upload.part_size_mib);
+        let ranges = parts(self.task.size, size);
+        let count = ranges.len();
         let permits = Arc::new(Semaphore::new(settings.upload.parts_per_file as usize));
         let mut jobs = JoinSet::new();
-        for (index, (offset, len)) in parts(self.task.size, size).into_iter().enumerate() {
+        for (index, (offset, len)) in ranges.into_iter().enumerate() {
             let number = index as i32 + 1;
             let part = Part {
                 client: client.clone(),
@@ -160,11 +165,13 @@ impl Upload {
                 upload_id: upload_id.to_owned(),
                 path: self.task.local_path.clone(),
                 number,
+                count,
                 offset,
                 len,
                 progress: self.progress.clone(),
                 limiter: self.limiter.clone(),
                 settings: settings.clone(),
+                warn: self.warn.clone(),
             };
             let permits = permits.clone();
             jobs.spawn(async move {
@@ -257,7 +264,7 @@ impl MultipartUpload<'_> {
                             )
                             .send()
                     },
-                    || {},
+                    |note| warn(format!("CompleteMultipartUpload failed: {note}")),
                 );
                 tokio::select! {
                     () = cancel.cancelled() => Err(Failure::Cancelled),
@@ -277,7 +284,7 @@ impl MultipartUpload<'_> {
                         .upload_id(self.upload_id)
                         .send()
                 },
-                || {},
+                |_| {},
             )
             .await;
             if let Err(e) = abort {
@@ -295,11 +302,14 @@ struct Part {
     upload_id: String,
     path: PathBuf,
     number: i32,
+    /// Number of parts in the upload, for messages.
+    count: usize,
     offset: u64,
     len: u64,
     progress: Arc<AtomicU64>,
     limiter: Option<Arc<RateLimiter>>,
     settings: Settings,
+    warn: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl Part {
@@ -323,7 +333,10 @@ impl Part {
                     .disable_payload_signing()
                     .send()
             },
-            || tracker.rollback(),
+            |note| {
+                tracker.rollback();
+                (self.warn)(format!("part {}/{} failed: {note}", self.number, self.count));
+            },
         )
         .await?;
         Ok(CompletedPart::builder()
@@ -336,7 +349,7 @@ impl Part {
 
 /// HeadObject: 404 = free.
 async fn key_exists(client: Client, net: NetworkSettings, bucket: String, key: String) -> Result<bool, Failure> {
-    match retry_sdk(&net, || client.head_object().bucket(&bucket).key(&key).send(), || {}).await {
+    match retry_sdk(&net, || client.head_object().bucket(&bucket).key(&key).send(), |_| {}).await {
         Ok(_) => Ok(true),
         Err(e) if status(e.as_ref()) == Some(404) => Ok(false),
         Err(e) => Err(Failure::sdk(*e)),

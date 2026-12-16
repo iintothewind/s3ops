@@ -10,7 +10,7 @@ pub use keys::{check_name, child_name, folder_key, parent_prefix, parse_location
 pub use object::{MAX_PRESIGN_SECS, ObjectHead, UrlInfo, UrlStatus, encode_key, public_url};
 pub use props::PropValue;
 pub use search::{Matcher, SearchChunk};
-pub(crate) use session::s3_error;
+pub(crate) use session::{describe, s3_error};
 pub use session::{S3Session, endpoint_url};
 
 /// One bucket from ListBuckets.

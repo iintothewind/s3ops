@@ -43,12 +43,36 @@ pub(super) fn backoff(attempt: u32, net: &NetworkSettings) -> Duration {
     cap.mul_f64(fraction)
 }
 
+/// A failed attempt about to be retried, handed to `on_retry`.
+#[derive(Debug)]
+pub(crate) struct RetryNote {
+    /// 1-based number of the retry that follows.
+    pub retry: u32,
+    pub max_retries: u32,
+    pub delay: Duration,
+    pub reason: String,
+}
+
+impl std::fmt::Display for RetryNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; retry {}/{} in {:.1}s",
+            self.reason,
+            self.retry,
+            self.max_retries,
+            self.delay.as_secs_f64()
+        )
+    }
+}
+
 /// Runs `op` until it succeeds, fails with a non-retryable error, or `max_retries` retries are
-/// used. `on_retry` runs before each retry (e.g. to roll back progress of the failed attempt).
+/// used. `on_retry` runs before each retry with why the attempt failed (e.g. to roll back
+/// progress of the failed attempt and report it).
 pub(crate) async fn with_retry<T, E, Fut>(
     net: &NetworkSettings,
     op: impl FnMut() -> Fut,
-    on_retry: impl FnMut(),
+    on_retry: impl FnMut(&RetryNote),
 ) -> Result<T, Failure>
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
@@ -61,10 +85,10 @@ where
 pub(crate) async fn retry_sdk<T, E, Fut>(
     net: &NetworkSettings,
     mut op: impl FnMut() -> Fut,
-    mut on_retry: impl FnMut(),
+    mut on_retry: impl FnMut(&RetryNote),
 ) -> Result<T, Box<SdkError<E>>>
 where
-    E: ProvideErrorMetadata,
+    E: ProvideErrorMetadata + std::error::Error + 'static,
     Fut: Future<Output = Result<T, SdkError<E>>>,
 {
     let mut attempt = 0;
@@ -72,12 +96,30 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(e) if attempt < net.max_retries && is_retryable(&e) => {
-                on_retry();
-                tokio::time::sleep(backoff(attempt, net)).await;
+                let delay = backoff(attempt, net);
+                on_retry(&RetryNote {
+                    retry: attempt + 1,
+                    max_retries: net.max_retries,
+                    delay,
+                    reason: reason(&e),
+                });
+                tokio::time::sleep(delay).await;
                 attempt += 1;
             }
             Err(e) => return Err(Box::new(e)),
         }
+    }
+}
+
+/// Why an attempt failed: the S3 error, prefixed with the HTTP status when a response arrived.
+fn reason<E>(err: &SdkError<E>) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let what = crate::s3::describe(err);
+    match status(err) {
+        Some(code) => format!("HTTP {code}: {what}"),
+        None => what.to_string(),
     }
 }
 
@@ -106,6 +148,17 @@ mod tests {
         assert_eq!(backoff_cap(3, 1000, 30_000), Duration::from_secs(8));
         assert_eq!(backoff_cap(5, 1000, 30_000), Duration::from_secs(30));
         assert_eq!(backoff_cap(60, 60_000, 300_000), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn retry_note_reads_well() {
+        let note = RetryNote {
+            retry: 2,
+            max_retries: 5,
+            delay: Duration::from_millis(1500),
+            reason: "HTTP 400: RequestTimeout".into(),
+        };
+        assert_eq!(note.to_string(), "HTTP 400: RequestTimeout; retry 2/5 in 1.5s");
     }
 
     #[test]

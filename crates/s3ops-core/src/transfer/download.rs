@@ -116,7 +116,7 @@ impl Download {
                         .key(&self.task.key)
                         .send()
                 },
-                || {},
+                |_| {},
             )
             .await?;
             let size = head.content_length().unwrap_or(0).max(0) as u64;
