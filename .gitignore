@@ -1,5 +1,6 @@
 # Rust build output (Cargo.lock is committed: binary crate)
 /target/
+/dist/
 **/*.rs.bk
 
 # Debug / crash artifacts

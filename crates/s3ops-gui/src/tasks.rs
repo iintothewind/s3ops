@@ -82,6 +82,23 @@ pub fn format_eta(secs: u64) -> String {
     }
 }
 
+/// True when a task changes what `{bucket}/{prefix}` shows: any of its keys (source or
+/// destination) is inside — or above — the listed prefix. Folder keys end in `/`, so sibling
+/// folders like `p/a/` and `p/ab/` never match each other.
+pub(crate) fn affects_listing(bucket: &str, prefix: &str, info: &TaskInfo) -> bool {
+    if info.bucket != bucket {
+        return false;
+    }
+    let mut keys = vec![info.key.as_str()];
+    if let Some(dest) = &info.dest {
+        keys.push(&dest.key);
+    }
+    // Either direction counts: deleting `p/a/` empties the listed `p/a/x/`, and moving a file
+    // out of the listing removes it here.
+    keys.into_iter()
+        .any(|key| key.starts_with(prefix) || prefix.starts_with(key))
+}
+
 pub struct Tasks {
     rows: BTreeMap<TaskId, TaskRow>,
     filter: Filter,
@@ -141,11 +158,16 @@ impl Tasks {
         }
     }
 
-    /// True while any upload, copy, move or delete is queued or running.
-    pub fn writes_pending(&self) -> bool {
-        self.rows
-            .values()
-            .any(|r| r.info.kind != TaskKind::Download && matches!(r.state, TaskState::Queued | TaskState::Running))
+    /// True while a server-side write (Copy/Move/Delete) affecting `{bucket}/{prefix}` is queued
+    /// or running, so a batch of such writes refreshes once at the end. Uploads never block:
+    /// each upload refreshes the listing when it completes, so deferring on it only kept the
+    /// list stale until the upload finished. Downloads never block either.
+    pub fn writes_pending_for(&self, bucket: &str, prefix: &str) -> bool {
+        self.rows.values().any(|r| {
+            matches!(r.info.kind, TaskKind::Copy | TaskKind::Move | TaskKind::Delete)
+                && matches!(r.state, TaskState::Queued | TaskState::Running)
+                && affects_listing(bucket, prefix, &r.info)
+        })
     }
 
     /// Draws the tab; returns the commands for the clicked controls.
@@ -301,6 +323,8 @@ impl Tasks {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -315,5 +339,39 @@ mod tests {
         assert!(Filter::Stopped.accepts(TaskState::Paused));
         assert!(Filter::Stopped.accepts(TaskState::Cancelled));
         assert!(!Filter::Stopped.accepts(TaskState::Failed));
+    }
+
+    fn info(id: TaskId, kind: TaskKind, bucket: &str, key: &str) -> TaskInfo {
+        TaskInfo {
+            id,
+            kind,
+            bucket: bucket.into(),
+            key: key.into(),
+            local_path: PathBuf::new(),
+            size: 0,
+            dest: None,
+        }
+    }
+
+    #[test]
+    fn writes_pending_only_counts_current_listing() {
+        let mut tasks = Tasks::default();
+        // Upload running in another prefix must not block refreshing `b/p/`.
+        tasks.added(info(1, TaskKind::Upload, "b", "other/x"));
+        tasks.state(1, TaskState::Running, None);
+        assert!(!tasks.writes_pending_for("b", "p/"));
+        // A delete queued under the listed prefix does block.
+        tasks.added(info(2, TaskKind::Delete, "b", "p/a.txt"));
+        assert!(tasks.writes_pending_for("b", "p/"));
+        // Downloads never block, and finished writes do not either.
+        tasks.added(info(3, TaskKind::Download, "b", "p/a.txt"));
+        tasks.state(3, TaskState::Running, None);
+        tasks.state(2, TaskState::Completed, None);
+        assert!(!tasks.writes_pending_for("b", "p/"));
+        // An upload running into the listed prefix itself must not block either: it
+        // refreshes the listing when it completes.
+        tasks.added(info(4, TaskKind::Upload, "b", "p/new.txt"));
+        tasks.state(4, TaskState::Running, None);
+        assert!(!tasks.writes_pending_for("b", "p/"));
     }
 }

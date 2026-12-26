@@ -9,7 +9,7 @@ use s3ops_core::redact::SecretString;
 use s3ops_core::s3::{BucketInfo, ObjectHead, UrlInfo, parent_prefix, parse_location};
 use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
 use s3ops_core::service::CoreHandle;
-use s3ops_core::transfer::{LogLevel, TaskInfo, TaskKind, TaskState, copy_blocker};
+use s3ops_core::transfer::{LogLevel, TaskKind, TaskState, copy_blocker};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -23,7 +23,7 @@ use crate::dialogs::{
 use crate::file_table::{FileTable, RowKind, TableEvent};
 use crate::listing::PagedListing;
 use crate::options::{ConflictDialog, OptionsAction, OptionsDialog};
-use crate::tasks::Tasks;
+use crate::tasks::{Tasks, affects_listing};
 use crate::theme::{self, icons};
 
 const ACCOUNT_KEYS: [Key; 9] = [
@@ -126,23 +126,6 @@ enum MenuAction {
     Cut,
     Rename,
     Delete,
-}
-
-/// True when a completed Copy/Move/Delete task changes what `{bucket}/{prefix}` shows: any of
-/// its keys (source or destination) is inside — or above — the listed prefix. Folder keys end in
-/// `/`, so sibling folders like `p/a/` and `p/ab/` never match each other.
-fn affects_listing(bucket: &str, prefix: &str, info: &TaskInfo) -> bool {
-    if info.bucket != bucket {
-        return false;
-    }
-    let mut keys = vec![info.key.as_str()];
-    if let Some(dest) = &info.dest {
-        keys.push(&dest.key);
-    }
-    // Either direction counts: deleting `p/a/` empties the listed `p/a/x/`, and moving a file
-    // out of the listing removes it here.
-    keys.into_iter()
-        .any(|key| key.starts_with(prefix) || prefix.starts_with(key))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,6 +432,8 @@ impl App {
 
     fn navigate(&mut self, bucket: String, prefix: String) {
         self.context_at = None;
+        // The new listing is fetched fresh below; a deferred refresh for the old one is moot.
+        self.refresh_after_writes = false;
         self.cancel_listing();
         self.end_search();
         self.path_text = format!("{bucket}/{prefix}");
@@ -2038,11 +2023,15 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.context_menu(&ctx);
         self.file_drops(&ctx);
-        if self.refresh_after_writes && !self.tasks.writes_pending() {
+        // Refresh once writes affecting the current listing have drained. Writes for other
+        // buckets/prefixes do not block it; while search results are shown the flag is kept
+        // (not dropped) so the page refreshes when the search ends.
+        let pending = self.listing.as_ref().is_some_and(|l| {
+            self.tasks.writes_pending_for(&l.bucket, &l.prefix)
+        });
+        if self.refresh_after_writes && !pending && self.search.results.is_none() {
             self.refresh_after_writes = false;
-            if self.search.results.is_none() {
-                self.refresh_listing();
-            }
+            self.refresh_listing();
         }
     }
 }
