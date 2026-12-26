@@ -1,6 +1,9 @@
 # Reclaim disk space used by Rust builds (docs/design.md section 10b).
-# Run after every build/debug session and at the end of each milestone.
+# Default: conservative (release artifacts, stale incremental/pdb, sweep).
+# -Full: `cargo clean` everything under target/ (debug + every target triple);
+#        claim_disk.ps1 always uses -Full, so no build/test artifact survives.
 #Requires -Version 5.1
+param([switch]$Full)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -37,6 +40,17 @@ $before = Get-DirBytes $target
 Write-Host "target/ before: $(Format-Bytes $before)"
 
 if (Test-Path $target) {
+    if ($Full) {
+        Invoke-Cargo @('clean')
+        # Temp dirs left by integration tests.
+        Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 's3ops-test-*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $after = Get-DirBytes $target
+        Write-Host "target/ after:  $(Format-Bytes $after)"
+        Write-Host "freed:          $(Format-Bytes ($before - $after))"
+        return
+    }
+
     # 2. Release artifacts are only needed at milestone end.
     Invoke-Cargo @('clean', '--release')
 

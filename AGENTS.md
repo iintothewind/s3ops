@@ -13,4 +13,4 @@
 11. Verify connectivity with local scripts (call upstream APIs directly, or unit-test hooks); do not depend on a running proxy container.
 12. After edits, stop for the user to review. Commit/push only when the user explicitly approves.
 13. Language: discuss / analyze / reason with the user in Chinese; keep scripts and code in English; match each docs file's existing language (do not mix dominant languages within one file).
-14. Reclaim free space after build, compile, test jobs
+14. After every build, compile or test job, run `scripts/claim_disk.ps1` (Windows): reclaim `target/` and, when Kiri is used, prune all Docker build/test artifacts (images, containers, volumes, build cache) and `fstrim` the vhdx. On Linux/macOS run `scripts/reclaim.sh`.

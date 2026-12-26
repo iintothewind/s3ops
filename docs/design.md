@@ -30,7 +30,8 @@ If the Linux Secret Service is unavailable at runtime, the Edit Account dialog d
 s3ops/
 ├── Cargo.toml                  # workspace, profiles (§10b)
 ├── scripts/
-│   ├── reclaim.ps1             # Windows disk hygiene (§10b)
+│   ├── claim_disk.ps1          # Windows: target/ + Kiri Docker reclaim (§10b)
+│   ├── reclaim.ps1             # Windows target/ hygiene, called by claim_disk.ps1 (§10b)
 │   └── reclaim.sh              # Linux / macOS disk hygiene
 ├── crates/
 │   ├── s3ops-core/             # lib, no UI deps
@@ -360,7 +361,7 @@ panic = "abort"
 Workflow:
 
 - Day-to-day loop: `cargo check` / `cargo clippy` (no codegen). `cargo build` only when running the app. `cargo test -p <crate>` scoped to the crate being changed. `--release` only at milestone end.
-- `scripts/reclaim.ps1` (Windows) and `scripts/reclaim.sh` (Linux/macOS) run after every build/debug session and are mandatory at the end of each milestone:
+- `scripts/claim_disk.ps1` (Windows) runs after every build/compile/test job (see Containers below); it calls `scripts/reclaim.ps1 -Full`, which runs `cargo clean` and removes every build/test artifact under `target/` (debug + all target triples). `scripts/reclaim.ps1` without `-Full` (Windows) and `scripts/reclaim.sh` (Linux/macOS, `--full` for the same full clean) are the conservative variants, run after every build/debug session and mandatory at the end of each milestone:
   1. Print `target/` size before.
   2. `cargo clean --release`.
   3. Delete `target/debug/incremental` and `target/debug/deps/*.pdb` older than the newest build.
@@ -369,7 +370,7 @@ Workflow:
   6. Delete integration-test temp dirs under the OS temp dir matching `s3ops-test-*`.
   7. Print size after and the freed amount.
 - Optional once: `cargo install cargo-sweep`.
-- Containers: the project does not need Docker. If containers are ever run through Kiri (Docker engine in the `kiri` WSL distro), reclaim with `docker system prune`, `docker builder prune -a` and `wsl -d kiri -u root fstrim -av` afterwards, following the [Kiri cleanup guide](https://gist.github.com/iintothewind/07034cea4a89157a821321956d4957f1).
+- Containers (Kiri on Windows): when Kiri's Docker engine (`kiri` WSL distro) is used for any build or test, `scripts/claim_disk.ps1` must run afterwards and reclaims all of it — `target/` hygiene plus `docker system prune -a --volumes`, `docker builder prune -a` and `wsl -d kiri -u root fstrim -v /` (following the [Kiri cleanup guide](https://gist.github.com/iintothewind/07034cea4a89157a821321956d4957f1)). `-Volumes` additionally deletes all unused named volumes (their data may be lost); `-SkipDocker` skips the Docker steps.
 - Toolchain note: on the development machine cargo lives at `%USERPROFILE%\.cargo\bin` (rustc 1.100.1, `stable-x86_64-pc-windows-msvc`); ensure it is on PATH (in Git Bash: `export PATH="$USERPROFILE/.cargo/bin:$PATH"`).
 
 ## 11. Error handling & logging (LOG-1, NFR-5)

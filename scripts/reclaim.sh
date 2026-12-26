@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Reclaim disk space used by Rust builds (docs/design.md §10b).
-# Run after every build/debug session and at the end of each milestone.
+# Default: conservative (release artifacts, stale incremental cache, sweep).
+# --full: `cargo clean` everything under target/ (debug + every target triple);
+#         no build/test artifact survives.
 set -euo pipefail
+
+full=0
+case "${1:-}" in
+  --full) full=1 ;;
+  "") ;;
+  *) echo "usage: reclaim.sh [--full]" >&2; exit 2 ;;
+esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -26,6 +35,16 @@ before=$(dir_kib "$target")
 echo "target/ before: $(fmt_kib "$before")"
 
 if [ -d "$target" ]; then
+  if [ "$full" -eq 1 ]; then
+    cargo clean
+    # Temp dirs left by integration tests.
+    find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 's3ops-test-*' -exec rm -rf {} + 2>/dev/null || true
+    after=$(dir_kib "$target")
+    echo "target/ after:  $(fmt_kib "$after")"
+    echo "freed:          $(fmt_kib $((before - after)))"
+    exit 0
+  fi
+
   # 2. Release artifacts are only needed at milestone end.
   cargo clean --release
 
