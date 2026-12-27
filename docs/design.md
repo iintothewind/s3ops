@@ -31,8 +31,11 @@ s3ops/
 ├── Cargo.toml                  # workspace, profiles (§10b)
 ├── scripts/
 │   ├── claim_disk.ps1          # Windows: target/ + Kiri Docker reclaim (§10b)
-│   ├── reclaim.ps1             # Windows target/ hygiene, called by claim_disk.ps1 (§10b)
-│   └── reclaim.sh              # Linux / macOS disk hygiene
+│   ├── claim_disk.cmd          # cmd.exe entry for claim_disk.ps1
+│   ├── kiri_reclaim.ps1        # Windows: delete all Kiri containers/images/volumes + recreate the vhdx (§10b)
+│   ├── reclaim.ps1             # Windows target/ hygiene, optional -Kiri (§10b)
+│   ├── reclaim.cmd             # cmd.exe entry for reclaim.ps1
+│   └── reclaim.sh              # Linux / macOS disk hygiene (--docker prunes the local engine)
 ├── crates/
 │   ├── s3ops-core/             # lib, no UI deps
 │   │   └── src/
@@ -361,7 +364,7 @@ panic = "abort"
 Workflow:
 
 - Day-to-day loop: `cargo check` / `cargo clippy` (no codegen). `cargo build` only when running the app. `cargo test -p <crate>` scoped to the crate being changed. `--release` only at milestone end.
-- `scripts/claim_disk.ps1` (Windows) runs after every build/compile/test job (see Containers below); it calls `scripts/reclaim.ps1 -Full`, which runs `cargo clean` and removes every build/test artifact under `target/` (debug + all target triples). `scripts/reclaim.ps1` without `-Full` (Windows) and `scripts/reclaim.sh` (Linux/macOS, `--full` for the same full clean) are the conservative variants, run after every build/debug session and mandatory at the end of each milestone:
+- `scripts/claim_disk.ps1` (Windows; cmd.exe entry: `scripts/claim_disk.cmd`) runs after every build/compile/test job (see Containers below); it calls `scripts/reclaim.ps1 -Full`, which runs `cargo clean` and removes every build/test artifact under `target/` (debug + all target triples), then the Kiri steps. `scripts/reclaim.ps1` without `-Full` (Windows; cmd.exe entry: `scripts/reclaim.cmd`) and `scripts/reclaim.sh` (Linux/macOS, `--full` for the same full clean) are the conservative variants, run after every build/debug session and mandatory at the end of each milestone:
   1. Print `target/` size before.
   2. `cargo clean --release`.
   3. Delete `target/debug/incremental` and `target/debug/deps/*.pdb` older than the newest build.
@@ -369,8 +372,11 @@ Workflow:
   5. If `target/` is still > 5 GiB → `cargo clean`.
   6. Delete integration-test temp dirs under the OS temp dir matching `s3ops-test-*`.
   7. Print size after and the freed amount.
+  `-DryRun` (both `.ps1` and `.cmd`) prints the sizes and the plan and deletes nothing.
 - Optional once: `cargo install cargo-sweep`.
-- Containers (Kiri on Windows): when Kiri's Docker engine (`kiri` WSL distro) is used for any build or test, `scripts/claim_disk.ps1` must run afterwards and reclaims all of it — `target/` hygiene plus `docker system prune -a --volumes`, `docker builder prune -a` and `wsl -d kiri -u root fstrim -v /` (following the [Kiri cleanup guide](https://gist.github.com/iintothewind/07034cea4a89157a821321956d4957f1)). `-Volumes` additionally deletes all unused named volumes (their data may be lost); `-SkipDocker` skips the Docker steps.
+- Containers (Kiri on Windows): Kiri's Docker engine runs inside the `kiri` WSL2 distro, whose disk is the sparse file `%LOCALAPPDATA%\Kiri\wsl\kiri\ext4.vhdx`. `scripts/kiri_reclaim.ps1` is the single place that reclaims what containers take; `claim_disk.ps1` calls it and `reclaim.ps1 -Kiri` runs it directly. Measured facts, so no step here is wasted effort: pruning frees space **inside the guest only**; guest `wsl -d kiri -u root fstrim -v /` discarded 1 TiB and left the vhdx allocation unchanged; `wsl --manage kiri --set-sparse true` reclaimed only part (76 GB → 23 GB, the old blocks stayed); `diskpart compact vdisk` rejects a sparse vdisk, and switching sparse off first expands the file to its logical size (22 GB → 51 GB). Therefore the only reliable reclaim is recreating the vhdx, which is `kiri_reclaim.ps1`'s default: delete every container, image, volume, network and build-cache entry, stop `kiri-win.exe` (it would auto-restart the distro and the next step would fail with `WSL_E_DISTRO_NOT_STOPPED`), `wsl --terminate kiri`, `wsl --unregister kiri`, start `kiri-win.exe` again so Kiri rebuilds the distro (fresh vhdx ≈ 90 MB). `-Keep` does the same shrink with the content preserved: `wsl --export` → `--unregister` → `--import --version 2` (measured 76 GB → 357 MB, data intact; `--import` resets the distro's default user to root) and leaves the backup tar for the user to delete. `-PruneOnly` prunes inside the guest and keeps the engine up (no vhdx shrink), which is `claim_disk.ps1`'s default so the next build is not slowed down; `-SkipVolumes` keeps volumes, named and anonymous (`claim_disk.ps1 -Volumes` deletes them); `-Force` skips the confirmation; `-DryRun` (and `-WhatIf`) prints the plan. `-SkipDocker` on `claim_disk.ps1` skips all Kiri steps.
+  Acceptance, in this order: the vhdx **allocated** size (`fsutil file queryallocranges`, cluster-aligned ranges summed; Explorer "Size" and `Get-Item .Length` keep the logical value and must not be used) close to `wsl -d kiri -- df -h /`; C: free space increased by the same amount; `docker version` reports the server and `docker context ls` marks `kiri` current. `kiri_reclaim.ps1` prints all of it.
+- Linux/macOS containers: `scripts/reclaim.sh --docker` deletes every container, image, volume, network and build-cache entry of the local Docker engine. There the engine's data dir (`docker info --format '{{.DockerRootDir}}'`) is a normal directory on the host filesystem, so pruning does return the space, and the script prints `docker system df` plus `df -h` before and after.
 - Toolchain note: on the development machine cargo lives at `%USERPROFILE%\.cargo\bin` (rustc 1.100.1, `stable-x86_64-pc-windows-msvc`); ensure it is on PATH (in Git Bash: `export PATH="$USERPROFILE/.cargo/bin:$PATH"`).
 
 ## 11. Error handling & logging (LOG-1, NFR-5)

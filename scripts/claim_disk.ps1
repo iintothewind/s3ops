@@ -1,18 +1,31 @@
 # claim_disk: reclaim disk space after every build, compile or test job on Windows.
-# Combines scripts/reclaim.ps1 (target/ hygiene) with the Kiri/Docker reclaim from
-# https://gist.github.com/iintothewind/07034cea4a89157a821321956d4957f1:
-# prune unused Docker images/containers/build cache, then fstrim the sparse vhdx so
-# freed blocks return to NTFS. Safe to run repeatedly.
+# Combines scripts/reclaim.ps1 -Full (target/ hygiene) with scripts/kiri_reclaim.ps1
+# (docs/design.md section 10b): every container, image, build-cache entry - and with -Volumes every
+# volume - in Kiri's WSL distro is deleted.
 #
-# Usage:  pwsh -NoProfile -File scripts/claim_disk.ps1 [-Volumes] [-SkipDocker]
-#   -Volumes     also delete ALL unused named volumes (`docker volume prune`).
-#                Default only removes anonymous volumes (build/test artifacts);
-#                named volumes may hold other projects' persistent data.
-#   -SkipDocker  target/ hygiene only; no Docker prune / fstrim
+# The vhdx is NOT recreated by default: the after-build job keeps the Docker engine running for
+# the next build, so it only prunes inside the guest. Pruning does not shrink ext4.vhdx (guest
+# fstrim and `--set-sparse` do not either, measured). -Rebuild does the real reclaim: it stops
+# kiri-win, recreates the distro and returns the space to NTFS.
+# Safe to run repeatedly.
+#
+# Usage:  pwsh -NoProfile -File scripts/claim_disk.ps1 [-Volumes] [-Rebuild] [-Keep] [-SkipDocker] [-Force] [-DryRun]
+#   -Volumes     also delete ALL volumes, named and anonymous. Default keeps named volumes,
+#                which may hold other projects' persistent data.
+#   -Rebuild     recreate the vhdx so the freed blocks really return to C: (kills the engine;
+#                combine with -Volumes for the full delete-everything reclaim).
+#   -Keep        with -Rebuild, preserve the distro content via export/unregister/import.
+#   -SkipDocker  target/ hygiene only; no Kiri steps.
+#   -Force       no interactive confirmation.
+#   -DryRun      print sizes and the plan, change nothing.
 #Requires -Version 5.1
 param(
     [switch]$Volumes,
-    [switch]$SkipDocker
+    [switch]$Rebuild,
+    [switch]$Keep,
+    [switch]$SkipDocker,
+    [switch]$Force,
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,43 +33,17 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 
 # 1. Rust target/ hygiene: -Full removes every build/test artifact
 #    (`cargo clean`, debug + all target triples), not just release artifacts.
-& "$PSScriptRoot/reclaim.ps1" -Full
+# Array splatting binds positionally; hashtables bind the switches by name.
+$targetArgs = @{ Full = $true }
+if ($DryRun) { $targetArgs.DryRun = $true }
+& "$PSScriptRoot/reclaim.ps1" @targetArgs
 
-if (-not $SkipDocker) {
-    # 2. Kiri Docker: docker CLI ships in %LOCALAPPDATA%\Kiri\bin.
-    $kiriBin = Join-Path $env:LOCALAPPDATA 'Kiri\bin'
-    if (Test-Path $kiriBin) { $env:PATH = "$kiriBin;$env:PATH" }
-    if (Get-Command docker -ErrorAction SilentlyContinue) {
-        try {
-            $server = docker version --format '{{.Server.Version}}' 2>$null
-            if ($server) {
-                Write-Host "Kiri Docker server: $server"
-                docker system df
-                docker system prune -a --volumes -f
-                docker builder prune -a -f
-                if ($Volumes) {
-                    Write-Host "WARNING: deleting ALL unused named volumes (other projects' data may be lost)."
-                    docker volume prune -f
-                }
-            } else {
-                Write-Host "Kiri Docker server not reachable; skipping prune." -ForegroundColor Yellow
-            }
-        } catch {
-            Write-Host "Docker prune failed (continuing): $_" -ForegroundColor Yellow
-        }
-        # 3. Trim the sparse vhdx so freed blocks return to NTFS. Alpine's BusyBox
-        #    fstrim has no -a; trim the root filesystem explicitly.
-        try {
-            wsl -d kiri -u root fstrim -v /
-        } catch {
-            Write-Host "fstrim failed (continuing): $_" -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host "docker CLI not found; skipping Docker prune / fstrim." -ForegroundColor Yellow
-    }
-    $vhdx = Join-Path $env:LOCALAPPDATA 'Kiri\wsl\kiri\ext4.vhdx'
-    if (Test-Path $vhdx) {
-        $mb = [math]::Round((Get-Item $vhdx).Length / 1MB)
-        Write-Host "kiri ext4.vhdx logical size: $mb MiB (actual usage is smaller; see Explorer properties)"
-    }
-}
+if ($SkipDocker) { return }
+
+# 2. Kiri: prune the artifacts of this build. -Rebuild adds the vhdx recreation, the only step
+#    that returns container space to NTFS.
+$kiriArgs = @{ SkipVolumes = (-not $Volumes) }
+if ($Rebuild) { if ($Keep) { $kiriArgs.Keep = $true } } else { $kiriArgs.PruneOnly = $true }
+if ($Force) { $kiriArgs.Force = $true }
+if ($DryRun) { $kiriArgs = @{ DryRun = $true } }
+& "$PSScriptRoot/kiri_reclaim.ps1" @kiriArgs
