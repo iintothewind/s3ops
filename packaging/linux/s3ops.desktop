@@ -2,7 +2,7 @@
 Type=Application
 Name=s3ops
 GenericName=S3 Browser
-Comment=Desktop client for Amazon S3 and S3-compatible storage
+Comment=Desktop client for Amazon S3, S3-compatible storage and SFTP
 Exec=s3ops
 Icon=s3ops
 Terminal=false

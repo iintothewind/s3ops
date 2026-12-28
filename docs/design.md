@@ -20,7 +20,7 @@ Crate versions are pinned to the latest stable at implementation time and record
 | Config | `serde`, `toml`, `directories` | |
 | Logging | `tracing`, `tracing-appender`, `tracing-subscriber` (`fmt`) | LOG-1 |
 | Packaging | `winresource` (build dependency), `cargo-bundle` (CI tool) | NFR-4 |
-| Misc | `thiserror`, `anyhow`, `uuid`, `humansize`, `globset`, `percent-encoding`, `mime_guess`, `futures`, `crossbeam-channel` | |
+| Misc | `async-trait` (object-safe `Storage`), `thiserror`, `anyhow`, `uuid`, `humansize`, `globset`, `percent-encoding`, `mime_guess`, `futures`, `crossbeam-channel` | |
 
 If the Linux Secret Service is unavailable at runtime, the Edit Account dialog disables "OS credential store" and forces master-password mode with an explanatory note (ACC-6).
 
@@ -41,8 +41,10 @@ s3ops/
 │   │   └── src/
 │   │       ├── config.rs       # accounts, settings (SET-1)
 │   │       ├── secrets.rs      # keyring + master password (ACC-6)
-│   │       ├── s3/             # client factory, region cache, list/search, bucket props, url
-│   │       ├── transfer/       # queue, upload, download, journal
+│   │       ├── storage/        # protocol-neutral `Storage` trait, listing types, search, keys (§4a)
+│   │       ├── s3/             # `Storage` for S3: client factory, region cache, bucket props, url, transfer workers
+│   │       ├── sftp/           # `Storage` for SFTP: session, auth, ssh config, host keys, transfer workers (§4b)
+│   │       ├── transfer/       # queue, conflicts, rate limit, backoff, journal (no protocol code)
 │   │       ├── events.rs       # Command / Event enums
 │   │       └── platform.rs     # cfg-gated OS specifics (§10a)
 │   └── s3ops-gui/              # bin `s3ops`
@@ -160,6 +162,31 @@ prefix = "a/content/video/clips/"   # "" = bucket root
 - Config saves are atomic: write `config.toml.tmp`, then rename over `config.toml`.
 - Test connection (ACC-5) builds a temporary client from the unsaved dialog values and runs ListBuckets.
 
+## 4a. Storage abstraction
+
+- `storage::Storage` (object-safe, `Arc<dyn Storage>`) is all the dispatcher (`service.rs`) and the transfer manager know about an account: listing, search input (`list_flat`), object head, create folder, rename, and one method per transfer kind (`upload`, `download`, `copy`, `delete`).
+- `storage::connect(account, settings, secret)` picks the implementation from the account kind. `aws_sdk_s3` is used only inside `s3/`.
+- `transfer/` owns what every protocol shares: lanes, state machine, conflicts, rate limiter, backoff, journal, part files (`transfer::local`). It hands a worker a `Job` (plus limiter and conflicts for uploads and downloads); the worker belongs to the protocol, so S3 keeps multipart uploads and ranged downloads.
+- S3-only features (bucket properties, web URLs, presigned URLs) are reached through `Storage::s3()`, which is `None` for other protocols; such a request then fails with "not available for this account type".
+- `Storage::rename` either renames natively or passes the server-side moves that make up the rename to the queue (S3).
+- `secrets::Secret` is what an account authenticates with: S3 key pair, login password or key-file passphrase. Keyring and master-password storage work the same for each; the stored JSON is told apart by its fields, and the S3 form is unchanged. `Secret::None` (`SecretRef::None`) is for logins that need nothing stored.
+- `AccountKind::capabilities()` tells the GUI and the dispatcher what to offer: server-side copy, web URLs, bucket properties, native rename, free names.
+
+## 4b. SFTP (SFT-1 … SFT-7)
+
+Crates: `russh` (SSH, `aws-lc-rs` backend as for TLS) and `russh-sftp` (`RawSftpSession`, pipelined requests).
+
+- **Addressing.** The file system is one container named `""`, so `bucket/key` reads as an absolute path everywhere; folder keys end in `/`. `BucketInfo::home` is the folder to open first.
+- **Config.** `[accounts.sftp]` with `auth = "password" | "key" | "ssh_config"`; S3 fields are optional and only validated for S3 kinds. Older config files load unchanged.
+- **Connection** (`sftp/session.rs`). One SSH connection per account, shared by `with_settings` clones, with a pool of SFTP channels: 6 for transfers, 2 for browsing, so transfers never block browsing (OpenSSH allows 10). A channel returns to the pool only after success; otherwise it is closed, which also releases remote handles. A dead connection is replaced on the next use; browsing requests are repeated once. A refused login is remembered until the next ListBuckets (Refresh), so a queue of files does not cause a series of failed logins and a ban.
+- **Login** (`sftp/auth.rs`). Order for keys as in ssh: agent keys that match a configured file, up to 5 other agent keys unless `IdentitiesOnly`, then the files. Agent: `IdentityAgent`, else `SSH_AUTH_SOCK`; on Windows the OpenSSH agent pipe, then Pageant (`platform::ssh_agent`).
+- **ssh config** (`sftp/ssh_config.rs`). Own parser for the keywords in SFT-1; unknown keywords are ignored, `Match` with `exec` and the like never applies. Resolved at every connect.
+- **Host keys** (`sftp/host_keys.rs`). `CoreError::UnknownHostKey` → `Event::UnknownHostKey` → dialog → `Command::TrustHostKey` → the GUI repeats the request. Host certificates (`@cert-authority`) are not supported.
+- **Listing.** SFTP cannot page; a folder is read once, sorted, and pages are cut from memory (last folder only). The continuation token is an index.
+- **Upload.** `.s3ops-<random>.part` in the target folder, 2 MiB of unconfirmed writes in flight, size check, then `posix-rename@openssh.com` for Overwrite, else a plain rename (preceded by a delete for Overwrite when the server lacks the extension).
+- **Download.** 2 MiB of reads in flight, written in order; every `download.chunk_size_mib` is synced and journaled. The journal's ETag column holds `mtime-<seconds>`. Size and time are checked again at the end.
+- **Delete.** `lstat` decides, so symlinks are removed and not followed; the root is refused.
+
 ## 5. S3 client & regions (BKT-1, BKT-3)
 
 - One `aws_sdk_s3::Client` per `(account, region, accelerate)`, cached in a `HashMap`; cache cleared on account edit or `SwitchAccount`.
@@ -215,7 +242,7 @@ enum PropValue { Ok(String), NotConfigured, Denied, Error(String) }
 
 - A `TransferManager` tokio task owns all task state. Two lanes (upload, download), each a FIFO queue with its own running count capped at `upload.concurrent_files` / `download.concurrent_files` (TRF-2, TRF-4) and its own bandwidth limiter.
 - Per-file inner `Semaphore` sized `upload.parts_per_file` / `download.ranges_per_file`.
-- Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1). Core rebuilds the active `S3Session` with the new settings (same keys, region cache kept) and hands it to the manager; a running file keeps the session it started with.
+- Settings snapshot taken when a file starts; `UpdateSettings` affects only files started afterwards (SET-1). Core rebuilds the active session (`Storage::with_settings`) with the new settings (same keys, region cache kept) and hands it to the manager; a running file keeps the session it started with.
 
 ### Conflicts (TRF-9)
 
@@ -335,7 +362,7 @@ Packaging (`.github/workflows/release.yml`, the only GitHub workflow; it runs on
 | Linux | `s3ops-<ver>-linux-x86_64.tar.gz` | linked against glibc 2.17 (Rust std's minimum) with `cargo zigbuild --target x86_64-unknown-linux-gnu.2.17` (zig 0.17.1, cargo-zigbuild 0.24.1); the job fails if the binary requires a newer glibc. X11, Wayland, xkbcommon and GPU libraries are loaded at runtime, so only libc/libm/libpthread/libdl are linked; binary + `packaging/linux/s3ops.desktop` + hicolor icons 16–512 px (`assets/linux/`) + `install.sh` (per-user install to `~/.local`; rebuilds the user icon cache and menu database, because GTK trusts a stale `icon-theme.cache` and would not find the new icon) |
 | macOS | `s3ops-<ver>-macos-aarch64.zip` → `s3ops.app` | `cargo bundle --release` (cargo-bundle 0.12.0, no `--bin`: that switches to `[package.metadata.bundle.bin.<name>]`) with `[package.metadata.bundle]` in `crates/s3ops-gui/Cargo.toml`; `MACOSX_DEPLOYMENT_TARGET=12.0`; the job fails unless `Info.plist` has the identifier, icon and `LSMinimumSystemVersion` 12.0 |
 
-Icons are generated by `scripts/make_icons.py` (Pillow) into `assets/`; the window icon is `assets/icon.png`, compiled into the binary.
+Icons are scaled from `assets/logo.png` by `scripts/make_icons.py` (Pillow) into `assets/`; the window icon is `assets/icon.png`, compiled into the binary.
 
 No CI runs on push or PR: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (with rclone on PATH) are run locally before a push. Each tagged release builds on Windows, Linux and macOS runners, which catches platform-specific build breakage (NFR-7).
 
@@ -392,6 +419,8 @@ Workflow:
 - **Settings**: validation rejects out-of-range values per the SET-1 table; config round-trip keeps every key.
 - **Local integration** (default `cargo test`): spawn `rclone serve s3 --auth-key s3ops,s3opssecret --addr 127.0.0.1:<free port> <tempdir>` with an `S3 Compatible` + path-style account. Cover list, search, upload (small), download (multi-range, folders), resume after a simulated kill mid-download (drop the core, restart on the same journal → identical bytes), ETag-change restart, cancel discarding data, conflicts (Overwrite / Skip / Rename / Apply to all, uploads and downloads), settings applied to later files. The file log has its own test binary (`tests/logging.rs`, the logger is process-global). Skip with a message if `rclone` is not on PATH.
 - **Pagination**: seed 2,500 keys under one prefix on the rclone server with `list_page_size = 1000` → pages of 1000 / 1000 / 500; Next/Prev return identical page contents; `has_more = false` on page 3.
+- **SFTP** (`tests/sftp.rs`, Unix only, default `cargo test`): against a private `sshd` on 127.0.0.1 (key, agent and ssh-config logins, listing, moves, uploads, downloads, resume through a proxy that cuts the connection, restart) and `rclone serve sftp` (password login, deletes). `sshd` serves the real file system, so deletes are only tested against rclone, whose root is a temporary folder; the rules against deleting the root or through symlinks have unit tests. Skipped when the programs are missing.
+- **GUI**: one test draws the real window without a display (SFTP account, edit and import dialogs).
 - **Live AWS** (ignored by default; `cargo test -- --ignored live_`): reads `S3OPS_TEST_ACCESS_KEY`, `S3OPS_TEST_SECRET_KEY`, `S3OPS_TEST_BUCKET` (= `acrotech-images`), `S3OPS_TEST_REGION` (= `us-west-1`) from the environment. Covers list buckets, list prefix, bucket props, web-URL public check. Writes only under `s3ops-test/<uuid>/` and deletes it at the end.
 - Credentials never appear in docs, tests or repo files; only the env var names above.
 

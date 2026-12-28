@@ -24,27 +24,37 @@ fn awkward(s: &str) -> Option<char> {
     s.chars().find(|&c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
 }
 
+/// Why `name` cannot be one path segment. `free` names may hold anything but `/` and control
+/// characters (SFTP); others are kept readable in URLs.
+fn segment_problem(name: &str, free: bool) -> Option<String> {
+    if name == "." || name == ".." {
+        return Some(format!("“{name}” is not a valid name."));
+    }
+    if free {
+        let bad = name.chars().find(|c| *c == '/' || c.is_control())?;
+        return Some(format!("“{}” is not allowed in names.", bad.escape_default()));
+    }
+    awkward(name).map(|c| format!("“{c}” {BAD_CHAR_MSG}"))
+}
+
 const BAD_CHAR_MSG: &str = "is not allowed in names: use letters, digits, - _ . and / between levels.";
 
 /// Folder key for the New folder input `input` below `prefix` (ends in `/` or is empty):
 /// `a/b/c` under `p/` → `p/a/b/c/`. The input is trimmed; empty segments (leading, trailing,
 /// doubled `/`) are dropped. Each segment may only hold letters, digits, `-`, `_`, `.` so keys
-/// stay readable in URLs; `.` and `..` are refused.
-pub fn folder_key(prefix: &str, input: &str) -> Result<String, String> {
+/// stay readable in URLs, unless names are `free`; `.` and `..` are refused.
+pub fn folder_key(prefix: &str, input: &str, free: bool) -> Result<String, String> {
     let segments: Vec<&str> = input.trim().split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return Err("Enter a folder name.".into());
     }
     for s in &segments {
-        if *s == "." || *s == ".." {
-            return Err(format!("“{s}” is not a valid folder name."));
-        }
-        if let Some(c) = awkward(s) {
-            return Err(format!("“{c}” {BAD_CHAR_MSG}"));
+        if let Some(problem) = segment_problem(s, free) {
+            return Err(problem);
         }
     }
     let key = format!("{prefix}{}/", segments.join("/"));
-    if key.len() > MAX_KEY_BYTES {
+    if !free && key.len() > MAX_KEY_BYTES {
         return Err(format!("Folder path is too long: {} bytes, S3 allows {MAX_KEY_BYTES}.", key.len()));
     }
     Ok(key)
@@ -52,16 +62,13 @@ pub fn folder_key(prefix: &str, input: &str) -> Result<String, String> {
 
 /// A single rename target name: trimmed, no `/`, not `.`/`..`, same allowed characters as one
 /// [`folder_key`] segment. Returned as owned text.
-pub fn check_name(name: &str) -> Result<String, String> {
+pub fn check_name(name: &str, free: bool) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Enter a new name.".into());
     }
-    if name == "." || name == ".." {
-        return Err(format!("“{name}” is not a valid name."));
-    }
-    if let Some(c) = awkward(name) {
-        return Err(format!("“{c}” {BAD_CHAR_MSG}"));
+    if let Some(problem) = segment_problem(name, free) {
+        return Err(problem);
     }
     Ok(name.to_owned())
 }
@@ -69,8 +76,8 @@ pub fn check_name(name: &str) -> Result<String, String> {
 /// New key when `source` (an object key or, ending in `/`, a folder prefix) is renamed to the
 /// single-segment `name`: parent and trailing slash are kept. `p/a/c.txt` → `p/a/{name}`,
 /// `p/a/` → `p/{name}/`. Validated by [`check_name`].
-pub fn renamed_key(source: &str, name: &str) -> Result<String, String> {
-    let name = check_name(name)?;
+pub fn renamed_key(source: &str, name: &str, free: bool) -> Result<String, String> {
+    let name = check_name(name, free)?;
     let folder = source.ends_with('/');
     // Parent = everything up to and including the last `/` of the part before the trailing slash.
     let base = if folder && source.len() > 1 { &source[..source.len() - 1] } else { source };
@@ -116,23 +123,25 @@ mod tests {
 
     #[test]
     fn folder_keys() {
-        assert_eq!(folder_key("p/", "a"), Ok("p/a/".into()));
-        assert_eq!(folder_key("p/", " a/b//c/ "), Ok("p/a/b/c/".into()));
-        assert_eq!(folder_key("", "视频-1_v.2"), Ok("视频-1_v.2/".into()));
+        assert_eq!(folder_key("p/", "a", false), Ok("p/a/".into()));
+        assert_eq!(folder_key("p/", " a/b//c/ ", false), Ok("p/a/b/c/".into()));
+        assert_eq!(folder_key("", "视频-1_v.2", false), Ok("视频-1_v.2/".into()));
         for bad in ["  ", "/", ".", "..", "a/../b", "a b", "a?b", "a#b", "a%20", "a\\b", "a&b", "a+b", "a~b", "a(1)"] {
-            assert!(folder_key("p/", bad).is_err(), "{bad:?} should be refused");
+            assert!(folder_key("p/", bad, false).is_err(), "{bad:?} should be refused");
         }
-        assert!(folder_key("", &"a".repeat(1100)).is_err());
+        assert!(folder_key("", &"a".repeat(1100), false).is_err());
+        assert_eq!(folder_key("p/", "a b/c+(1)", true), Ok("p/a b/c+(1)/".into()));
+        assert!(folder_key("p/", "a/../b", true).is_err() && folder_key("p/", "a\nb", true).is_err());
     }
 
     #[test]
     fn rename_targets() {
-        assert_eq!(renamed_key("p/a/c.txt", "d.txt"), Ok("p/a/d.txt".into()));
-        assert_eq!(renamed_key("c.txt", " d "), Ok("d".into())); // trimmed, root-level file
-        assert_eq!(renamed_key("p/a/", "b"), Ok("p/b/".into()));
-        assert_eq!(renamed_key("a/", "b"), Ok("b/".into()));
+        assert_eq!(renamed_key("p/a/c.txt", "d.txt", false), Ok("p/a/d.txt".into()));
+        assert_eq!(renamed_key("c.txt", " d ", false), Ok("d".into())); // trimmed, root-level file
+        assert_eq!(renamed_key("p/a/", "b", false), Ok("p/b/".into()));
+        assert_eq!(renamed_key("a/", "b", false), Ok("b/".into()));
         for bad in ["  ", ".", "..", "a/b", "a b"] {
-            assert!(renamed_key("p/x.txt", bad).is_err(), "{bad:?} should be refused");
+            assert!(renamed_key("p/x.txt", bad, false).is_err(), "{bad:?} should be refused");
         }
     }
 

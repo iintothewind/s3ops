@@ -1,14 +1,16 @@
 //! Main window (docs/requirements.md §5): menu bar, bucket tree, path bar, file table, pager.
 
 use eframe::egui::{self, Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit};
-use s3ops_core::config::{Account, Bookmark, Config, ConfigStore};
+use s3ops_core::config::{Account, AccountKind, Bookmark, Capabilities, Config, ConfigStore};
 use s3ops_core::events::{Command, Event, ReqId};
 use s3ops_core::format::{human_size, local_time};
 use s3ops_core::platform::secret_backend_available;
 use s3ops_core::redact::SecretString;
-use s3ops_core::s3::{BucketInfo, ObjectHead, UrlInfo, parent_prefix, parse_location};
-use s3ops_core::secrets::{StorageMode, delete_credentials, store_credentials};
+use s3ops_core::s3::{ObjectHead, UrlInfo};
+use s3ops_core::secrets::{StorageMode, delete_secret, store_secret};
 use s3ops_core::service::CoreHandle;
+use s3ops_core::sftp;
+use s3ops_core::storage::{BucketInfo, parent_prefix, parse_location};
 use s3ops_core::transfer::{LogLevel, TaskKind, TaskState, copy_blocker};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -18,7 +20,7 @@ use crate::bookmarks::{BookmarksAction, BookmarksDialog};
 use crate::dialogs::{
     BucketPropsDialog, ConfirmDelete, DeletePrompt, EditAccount, EditAction, ManageAccounts, ManageAction, Unlock,
     UnlockAction, WebUrlRow, WebUrlsAction, WebUrlsDialog, NewFolderAction, NewFolderDialog, RenameAction,
-    RenameDialog, url_access_label,
+    RenameDialog, HostKeyDialog, ImportAction, ImportSsh, url_access_label,
 };
 use crate::file_table::{FileTable, RowKind, TableEvent};
 use crate::listing::PagedListing;
@@ -66,6 +68,8 @@ struct Dialogs {
     delete_prompt: Option<DeletePrompt>,
     new_folder: Option<NewFolderDialog>,
     rename: Option<RenameDialog>,
+    import: Option<ImportSsh>,
+    host_key: Option<HostKeyDialog>,
 }
 
 impl Dialogs {
@@ -82,6 +86,8 @@ impl Dialogs {
             || self.delete_prompt.is_some()
             || self.new_folder.is_some()
             || self.rename.is_some()
+            || self.import.is_some()
+            || self.host_key.is_some()
     }
 }
 
@@ -98,7 +104,7 @@ struct Search {
 struct SearchResults {
     req_id: ReqId,
     prefix: String,
-    objects: Vec<s3ops_core::s3::ObjectInfo>,
+    objects: Vec<s3ops_core::storage::ObjectInfo>,
     scanned: u64,
     running: bool,
     limit_reached: bool,
@@ -120,6 +126,7 @@ struct Clipboard {
 /// Actions of the file table's right-click context menu.
 #[derive(Clone, Copy, PartialEq)]
 enum MenuAction {
+    Download,
     NewFolder,
     Paste,
     Copy,
@@ -160,6 +167,8 @@ pub struct App {
     core: CoreHandle,
     /// `None` when config.toml could not be read; the file is then never overwritten.
     store: Option<ConfigStore>,
+    /// The user's `~/.ssh`.
+    ssh_dir: PathBuf,
     config: Config,
     backend_available: bool,
     active: Option<Uuid>,
@@ -185,7 +194,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(core: CoreHandle, store: ConfigStore, loaded: Result<Config, String>) -> Self {
+    pub fn new(core: CoreHandle, store: ConfigStore, loaded: Result<Config, String>, ssh_dir: PathBuf) -> Self {
         let (store, config, message) = match loaded {
             Ok(config) => (Some(store), config, None),
             Err(e) => (
@@ -197,6 +206,7 @@ impl App {
         let mut app = Self {
             core,
             store,
+            ssh_dir,
             config,
             backend_available: secret_backend_available(),
             active: None,
@@ -248,6 +258,43 @@ impl App {
         self.active.and_then(|id| self.config.account(id))
     }
 
+    /// What the active account supports.
+    fn can(&self) -> Capabilities {
+        self.active_account()
+            .map_or(AccountKind::AmazonS3, |a| a.kind)
+            .capabilities()
+    }
+
+    fn edit_account(&mut self, original: Option<Account>) {
+        let hosts = sftp::hosts(&self.ssh_dir);
+        self.dialogs.edit = Some(EditAccount::new(original, self.backend_available, hosts));
+    }
+
+    /// Folder an SFTP account opens first.
+    fn home(&self) -> Option<&str> {
+        self.buckets.first().and_then(|b| b.home.as_deref())
+    }
+
+    fn import_accounts(&mut self, accounts: Vec<Account>) {
+        let before = self.config.accounts.len();
+        let first = accounts.first().map(|a| a.id);
+        self.config.accounts.extend(accounts);
+        if let Err(e) = self.save_config() {
+            self.config.accounts.truncate(before);
+            if let Some(dialog) = self.dialogs.import.as_mut() {
+                dialog.error = Some(e);
+            }
+            return;
+        }
+        self.dialogs.import = None;
+        if self.active.is_none()
+            && let Some(id) = first
+        {
+            self.dialogs.manage = None;
+            self.activate(id);
+        }
+    }
+
     // --- accounts ------------------------------------------------------------------------------
 
     /// Makes `id` active and remembers it across restarts (ACC-4).
@@ -256,6 +303,10 @@ impl App {
             return;
         };
         self.reset_view();
+        // Keys on the clipboard mean nothing in another account.
+        if self.active != Some(id) {
+            self.clipboard = None;
+        }
         self.active = Some(id);
         self.status = AccountStatus::Connecting;
         self.dialogs.unlock = None;
@@ -319,6 +370,11 @@ impl App {
                 Some("name") => "Display name",
                 Some("endpoint") => "Endpoint",
                 Some("region") => "Default region",
+                Some("host") => "Host",
+                Some("port") => "Port",
+                Some("user") => "User name",
+                Some("key_file") => "Private key",
+                Some("host_alias") => "Host",
                 _ => "Setting",
             };
             edit.error = Some(
@@ -331,13 +387,13 @@ impl App {
             return;
         }
 
-        let obsolete = match &outcome.credentials {
+        let obsolete = match &outcome.secret {
             Some(creds) => {
                 let mode = match &outcome.master_password {
                     Some(password) => StorageMode::Master { password },
                     None => StorageMode::Keyring,
                 };
-                match store_credentials(&mut account, creds, mode) {
+                match store_secret(&mut account, creds, mode) {
                     Ok(o) => Some(o),
                     Err(e) => {
                         edit.error = Some(e.to_string());
@@ -357,7 +413,7 @@ impl App {
             self.config = previous;
             if is_new {
                 // Best effort: do not leave keys of an account that was never saved.
-                let _ = delete_credentials(&account);
+                let _ = delete_secret(&account);
             }
             if let Some(edit) = self.dialogs.edit.as_mut() {
                 edit.error = Some(e);
@@ -377,15 +433,15 @@ impl App {
         let req_id = self.req_id();
         let settings = self.config.settings.clone();
         let Some(edit) = self.dialogs.edit.as_mut() else { return };
-        let credentials = match edit.credentials() {
+        let secret = match edit.secret() {
             Ok(c) => c,
             Err(e) => {
                 edit.test_result = Some(Err(e));
                 return;
             }
         };
-        if credentials.is_none() && edit.original.is_none() {
-            edit.test_result = Some(Err("Enter the keys first.".into()));
+        if secret.is_none() && edit.original.is_none() {
+            edit.test_result = Some(Err("Enter the password or keys first.".into()));
             return;
         }
         edit.test_req = Some(req_id);
@@ -394,7 +450,7 @@ impl App {
             req_id,
             account: edit.account(),
             settings,
-            credentials,
+            secret,
         });
     }
 
@@ -412,7 +468,7 @@ impl App {
             self.message = Some(e);
             return;
         }
-        if let Err(e) = delete_credentials(&account) {
+        if let Err(e) = delete_secret(&account) {
             self.message = Some(format!(
                 "Account deleted, but its stored keys could not be removed: {e}"
             ));
@@ -521,6 +577,7 @@ impl App {
             self.search.text.as_str()
         };
         self.table.set_filter(filter);
+        self.table.permissions = self.home().is_some();
     }
 
     // --- search (FIL-4) ------------------------------------------------------------------------
@@ -589,17 +646,22 @@ impl App {
                 bucket: bucket.clone(),
                 key: key.clone(),
             });
-            let req_id = self.req_id();
-            self.dock.url_req = Some(req_id);
-            self.core.send(Command::WebUrls {
-                req_id,
-                bucket,
-                keys: vec![key],
-            });
+            if self.can().web_urls {
+                let req_id = self.req_id();
+                self.dock.url_req = Some(req_id);
+                self.core.send(Command::WebUrls {
+                    req_id,
+                    bucket,
+                    keys: vec![key],
+                });
+            }
         }
     }
 
     fn open_bucket_props(&mut self) {
+        if !self.can().bucket_props {
+            return;
+        }
         let Some(bucket) = self.listing.as_ref().map(|l| l.bucket.clone()) else {
             self.message = Some("Select a bucket first.".into());
             return;
@@ -619,6 +681,9 @@ impl App {
     }
 
     fn open_web_urls(&mut self) {
+        if !self.can().web_urls {
+            return;
+        }
         let keys = self.table.selected_files();
         let Some(bucket) = self
             .listing
@@ -688,6 +753,10 @@ impl App {
 
     /// Fills the clipboard with the selection; `cut` makes pasting a move (DEL/CUT).
     fn copy_selection(&mut self, cut: bool) {
+        if !cut && !self.can().server_copy {
+            self.message = Some("SFTP cannot copy on the server; use Cut to move.".into());
+            return;
+        }
         let Some(l) = &self.listing else { return };
         let (files, folders) = self.table.selected_items();
         if files.is_empty() && folders.is_empty() {
@@ -780,7 +849,11 @@ impl App {
     fn ask_new_folder(&mut self) {
         self.context_at = None;
         let Some(l) = &self.listing else { return };
-        self.dialogs.new_folder = Some(NewFolderDialog::new(l.bucket.clone(), l.prefix.clone()));
+        self.dialogs.new_folder = Some(NewFolderDialog::new(
+            l.bucket.clone(),
+            l.prefix.clone(),
+            self.can().free_names,
+        ));
     }
 
     /// Opens the Rename dialog for the single selected file or folder.
@@ -798,7 +871,12 @@ impl App {
         // Prefill with the display name: the last segment (folder keys keep no trailing slash).
         let trimmed = source.trim_end_matches('/');
         let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
-        self.dialogs.rename = Some(RenameDialog::new(self.listing.as_ref().map(|l| l.bucket.clone()).unwrap_or_default(), source, name));
+        self.dialogs.rename = Some(RenameDialog::new(
+            self.listing.as_ref().map(|l| l.bucket.clone()).unwrap_or_default(),
+            source,
+            name,
+            self.can().free_names,
+        ));
     }
 
     /// Right-click menu over the file table (DEL/CUT/PASTE), open at `context_at`.
@@ -806,6 +884,7 @@ impl App {
         let Some(pos) = self.context_at else { return };
         let has_sel = self.table.has_selection();
         let sole_sel = self.table.sole_selection().is_some();
+        let can_copy = self.can().server_copy;
         let listing_bucket = self.listing.as_ref().map(|l| l.bucket.clone());
         let paste_enabled = match (&self.clipboard, &listing_bucket) {
             (Some(c), Some(b)) => c.bucket == *b,
@@ -824,6 +903,13 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     let listing_open = listing_bucket.is_some();
                     if ui
+                        .add_enabled(has_sel, egui::Button::new(format!("{} Download…", icons::DOWNLOAD_SIMPLE)))
+                        .on_hover_text("Download the selected files and folders to a folder you choose")
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Download);
+                    }
+                    if ui
                         .add_enabled(listing_open, egui::Button::new(format!("{} New folder…", icons::FOLDER_PLUS)))
                         .on_hover_text("Create a folder here; a/b/c creates nested folders")
                         .clicked()
@@ -840,7 +926,7 @@ impl App {
                     }
                     ui.separator();
                     let copy_tip = ctx.format_shortcut(&shortcut(Modifiers::COMMAND, Key::C));
-                    if ui
+                    if can_copy && ui
                         .add_enabled(has_sel, egui::Button::new(format!("{} Copy", icons::COPY)))
                         .on_hover_text(copy_tip)
                         .clicked()
@@ -874,6 +960,10 @@ impl App {
                 });
             });
         match action {
+            Some(MenuAction::Download) => {
+                self.context_at = None;
+                self.download_selection();
+            }
             // These clear `context_at` themselves.
             Some(MenuAction::NewFolder) => self.ask_new_folder(),
             Some(MenuAction::Paste) => self.paste(),
@@ -933,7 +1023,15 @@ impl App {
                 Event::Buckets { account_id, result } if self.active == Some(account_id) => {
                     self.buckets_loading = false;
                     match result {
-                        Ok(buckets) => self.buckets = buckets,
+                        Ok(buckets) => {
+                            self.buckets = buckets;
+                            let first = self.buckets.first().and_then(|b| Some((b.name.clone(), b.home.clone()?)));
+                            if self.listing.is_none()
+                                && let Some((name, home)) = first
+                            {
+                                self.navigate(name, home);
+                            }
+                        }
                         Err(e) => self.buckets_error = Some(e),
                     }
                 }
@@ -1033,9 +1131,16 @@ impl App {
                     Err(e) => self.message = Some(format!("Cannot create folder {key}: {e}")),
                 },
                 Event::Renamed { result, .. } => {
-                    // Success: the move tasks refresh the listing via `affects_listing`.
-                    if let Err(e) = result {
-                        self.message = Some(format!("Rename failed: {e}"));
+                    // Without a native rename the move tasks refresh the listing via `affects_listing`.
+                    match result {
+                        Ok(()) if self.can().native_rename => self.refresh_after_writes = true,
+                        Ok(()) => {}
+                        Err(e) => self.message = Some(format!("Rename failed: {e}")),
+                    }
+                }
+                Event::UnknownHostKey { key, test } => {
+                    if !test || self.dialogs.edit.is_some() {
+                        self.dialogs.host_key = Some(HostKeyDialog { key, test });
                     }
                 }
                 Event::Log { level, message } => {
@@ -1054,7 +1159,11 @@ impl App {
                 Event::ConnectionTested { req_id, result } => {
                     if let Some(edit) = self.dialogs.edit.as_mut().filter(|e| e.test_req == Some(req_id)) {
                         edit.test_req = None;
-                        edit.test_result = Some(result.map(|n| format!("OK — {n} bucket(s)")));
+                        let sftp = edit.account().kind == AccountKind::Sftp;
+                        edit.test_result = Some(result.map(|n| match sftp {
+                            true => "OK — connected".to_owned(),
+                            false => format!("OK — {n} bucket(s)"),
+                        }));
                     }
                 }
                 _ => {}
@@ -1073,7 +1182,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if consume(shortcut(CMD_ALT, Key::N)) {
-            self.dialogs.edit = Some(EditAccount::new(None, self.backend_available));
+            self.edit_account(None);
         }
         if consume(shortcut(CMD_ALT, Key::M)) {
             self.dialogs.manage = Some(ManageAccounts::default());
@@ -1138,6 +1247,7 @@ impl App {
     /// Options. Enabled states mirror `context_menu` and the keyboard shortcuts.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let can = self.can();
         let has_sel = self.table.has_selection();
         let listing_open = self.listing.is_some();
         let ready = matches!(self.status, AccountStatus::Ready);
@@ -1188,7 +1298,7 @@ impl App {
                 download = true;
             }
             ui.separator();
-            if ui
+            if can.server_copy && ui
                 .add_enabled(has_sel, egui::Button::new(format!("{} Copy", icons::COPY)))
                 .on_hover_text(&copy_tip)
                 .clicked()
@@ -1224,15 +1334,17 @@ impl App {
             {
                 refresh = true;
             }
-            ui.separator();
-            if ui
+            if can.web_urls || can.bucket_props {
+                ui.separator();
+            }
+            if can.web_urls && ui
                 .add_enabled(has_files, egui::Button::new(format!("{} Web URLs", icons::LINK)))
                 .on_hover_text(&urls_tip)
                 .clicked()
             {
                 web_urls = true;
             }
-            if ui
+            if can.bucket_props && ui
                 .add_enabled(listing_open, egui::Button::new(format!("{} Bucket properties", icons::INFO)))
                 .on_hover_text(&props_tip)
                 .clicked()
@@ -1309,13 +1421,16 @@ impl App {
                     .add(egui::Button::new("Add new account…").shortcut_text(add))
                     .clicked()
                 {
-                    self.dialogs.edit = Some(EditAccount::new(None, self.backend_available));
+                    self.edit_account(None);
                 }
                 if ui
                     .add(egui::Button::new("Manage accounts…").shortcut_text(manage))
                     .clicked()
                 {
                     self.dialogs.manage = Some(ManageAccounts::default());
+                }
+                if ui.button("Import from SSH config…").clicked() {
+                    self.dialogs.import = Some(ImportSsh::new(sftp::hosts(&self.ssh_dir)));
                 }
                 ui.separator();
                 if ui.add(egui::Button::new("Exit").shortcut_text(exit)).clicked() {
@@ -1333,7 +1448,7 @@ impl App {
                 let props = ui.ctx().format_shortcut(&shortcut(Modifiers::COMMAND, Key::P));
                 if ui
                     .add_enabled(
-                        self.listing.is_some(),
+                        self.listing.is_some() && self.can().bucket_props,
                         egui::Button::new("Properties…").shortcut_text(props),
                     )
                     .clicked()
@@ -1355,7 +1470,10 @@ impl App {
                     self.download_selection();
                 }
                 if ui
-                    .add_enabled(has_files, egui::Button::new("Generate Web URLs…").shortcut_text(urls))
+                    .add_enabled(
+                        has_files && self.can().web_urls,
+                        egui::Button::new("Generate Web URLs…").shortcut_text(urls),
+                    )
                     .clicked()
                 {
                     self.open_web_urls();
@@ -1415,7 +1533,8 @@ impl App {
 
     fn bucket_tree(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(theme::semibold(ui, "Buckets"));
+            let title = if self.home().is_some() { "Server" } else { "Buckets" };
+            ui.label(theme::semibold(ui, title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let enabled = matches!(self.status, AccountStatus::Ready);
                 let button = egui::Button::new(icons::ARROW_CLOCKWISE).frame_when_inactive(false);
@@ -1432,7 +1551,7 @@ impl App {
             AccountStatus::None => {
                 ui.label("No account selected.");
                 if ui.link("Add new account…").clicked() {
-                    self.dialogs.edit = Some(EditAccount::new(None, self.backend_available));
+                    self.edit_account(None);
                 }
                 return;
             }
@@ -1481,6 +1600,23 @@ impl App {
         if let Some(e) = &self.buckets_error {
             ui.label(RichText::new(e).color(theme::error(ui)));
         }
+        if let Some(home) = self.home().map(str::to_owned) {
+            let here = self.listing.as_ref().map(|l| l.prefix.clone());
+            let mut open = None;
+            let mut places = vec![("Home", home.as_str()), ("/", "")];
+            places.dedup_by_key(|(_, prefix)| *prefix);
+            for (label, prefix) in places {
+                let selected = here.as_deref() == Some(prefix);
+                let item = theme::nav_item(ui, selected, icons::ARCHIVE_BOX, theme::accent(ui), label);
+                if item.on_hover_text(format!("/{prefix}")).clicked() {
+                    open = Some(prefix.to_owned());
+                }
+            }
+            if let Some(prefix) = open {
+                self.navigate(String::new(), prefix);
+            }
+            return;
+        }
         let current = self.listing.as_ref().map(|l| l.bucket.clone());
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1499,6 +1635,7 @@ impl App {
 
     fn file_pane(&mut self, ui: &mut egui::Ui) {
         // Path bar.
+        let sftp = self.home().is_some();
         let bookmarked = self.current_bookmarked();
         let mut toggle = false;
         ui.horizontal(|ui| {
@@ -1526,14 +1663,18 @@ impl App {
                     }
                     ui.add(
                         TextEdit::singleline(&mut self.path_text)
-                            .hint_text("bucket/prefix/")
+                            .hint_text(if sftp { "/folder/" } else { "bucket/prefix/" })
                             .desired_width(f32::INFINITY),
                     )
                 })
                 .inner;
             if response.lost_focus() {
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    if let Some((bucket, prefix)) = parse_location(&self.path_text) {
+                    let location = match self.home() {
+                        Some(home) => Some((String::new(), typed_folder(&self.path_text, home))),
+                        None => parse_location(&self.path_text),
+                    };
+                    if let Some((bucket, prefix)) = location {
                         self.navigate(bucket, prefix);
                     }
                 } else if let Some(l) = &self.listing {
@@ -1614,7 +1755,11 @@ impl App {
             .frame(egui::Frame::central_panel(ui.style()).fill(ui.visuals().extreme_bg_color))
             .show(ui, |ui| {
             if self.listing.is_none() {
-                ui.centered_and_justified(|ui| ui.label("Select a bucket."));
+                let text = match self.active_account() {
+                    Some(a) if a.kind == AccountKind::Sftp => "Not connected.",
+                    _ => "Select a bucket.",
+                };
+                ui.centered_and_justified(|ui| ui.label(text));
                 return;
             }
             match self.table.ui(ui) {
@@ -1727,7 +1872,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.dock.tab, DockTab::Tasks, "Tasks");
             ui.selectable_value(&mut self.dock.tab, DockTab::Properties, "Properties");
-            ui.selectable_value(&mut self.dock.tab, DockTab::Headers, "Headers");
+            // HTTP headers: only accounts with URLs have them.
+            if self.can().web_urls {
+                ui.selectable_value(&mut self.dock.tab, DockTab::Headers, "Headers");
+            } else if self.dock.tab == DockTab::Headers {
+                self.dock.tab = DockTab::Properties;
+            }
             ui.selectable_value(&mut self.dock.tab, DockTab::EventLog, "Event log");
         });
         ui.separator();
@@ -1800,7 +1950,7 @@ impl App {
 
     /// Web URL and public status of the single selected file (FIL-5), loaded in the background.
     fn url_status(&self, ui: &mut egui::Ui) {
-        if self.dock.key.is_none() {
+        if self.dock.key.is_none() || !self.can().web_urls {
             return;
         }
         ui.separator();
@@ -1826,10 +1976,13 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(manage) = self.dialogs.manage.as_mut() {
             match manage.ui(ctx, &self.config) {
-                Some(ManageAction::Add) => self.dialogs.edit = Some(EditAccount::new(None, self.backend_available)),
+                Some(ManageAction::Add) => self.edit_account(None),
+                Some(ManageAction::Import) => {
+                    self.dialogs.import = Some(ImportSsh::new(sftp::hosts(&self.ssh_dir)));
+                }
                 Some(ManageAction::Edit(id)) => {
                     let original = self.config.account(id).cloned();
-                    self.dialogs.edit = Some(EditAccount::new(original, self.backend_available));
+                    self.edit_account(original);
                 }
                 Some(ManageAction::Delete(id)) => {
                     if let Some(a) = self.config.account(id) {
@@ -1849,6 +2002,27 @@ impl App {
                 Some(EditAction::Test) => self.test_connection(),
                 Some(EditAction::Cancel) => self.dialogs.edit = None,
                 None => {}
+            }
+        }
+        if let Some(import) = self.dialogs.import.as_mut() {
+            match import.ui(ctx, &self.config) {
+                Some(ImportAction::Import(accounts)) => self.import_accounts(accounts),
+                Some(ImportAction::Cancel) => self.dialogs.import = None,
+                None => {}
+            }
+        }
+        if let Some(dialog) = &self.dialogs.host_key
+            && let Some(trusted) = dialog.ui(ctx)
+        {
+            let (key, test) = (dialog.key.clone(), dialog.test);
+            self.dialogs.host_key = None;
+            if trusted {
+                self.core.send(Command::TrustHostKey(key));
+                if test {
+                    self.test_connection();
+                } else {
+                    self.refresh_buckets();
+                }
             }
         }
         if let Some(delete) = &self.dialogs.delete {
@@ -1997,8 +2171,28 @@ impl App {
     }
 }
 
+/// Folder key for path-bar text of an SFTP account; `~` is the folder opened first.
+fn typed_folder(text: &str, home: &str) -> String {
+    let text = text.trim();
+    let full = match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{}", rest.trim_start_matches('/')),
+        _ => text.to_owned(),
+    };
+    match full.trim_matches('/') {
+        "" => String::new(),
+        path => format!("{path}/"),
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl App {
+    /// One frame of the main window.
+    fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.shortcuts(&ctx);
@@ -2033,5 +2227,128 @@ impl eframe::App for App {
             self.refresh_after_writes = false;
             self.refresh_listing();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s3ops_core::config::{SftpConfig, SftpLogin};
+
+    /// Every text drawn in a frame.
+    fn frame(ctx: &egui::Context, app: &mut App) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        // Areas are laid out invisibly in their first frame.
+        ctx.run_ui(input(), |ui| app.show(ui)).textures_delta.clear();
+        let mut output = ctx.run_ui(input(), |ui| app.show(ui));
+        output.textures_delta.clear();
+        let mut text = String::new();
+        output.shapes.iter().for_each(|s| collect(&s.shape, &mut text));
+        assert!(!text.contains("use of"), "egui reports an id clash:\n{text}");
+        text
+    }
+
+    fn expect(text: &str, wanted: &[&str]) {
+        for w in wanted {
+            assert!(text.contains(w), "{w:?} missing in:\n{text}");
+        }
+    }
+
+    /// Draws the real window without a display: SFTP account, its dialogs, and an S3 account.
+    #[test]
+    fn draws_sftp_accounts() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            "Host web\n  HostName web.example.com\n  User joe\nHost inner\n  ProxyJump web\n",
+        )
+        .unwrap();
+        let paths = sftp::SshPaths {
+            ssh_dir: ssh.clone(),
+            known_hosts: home.path().join("known_hosts"),
+        };
+        // Nothing listens on port 1, so the connection fails at once.
+        let login = SftpLogin::Key {
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "joe".into(),
+            key_file: "~/.ssh/none".into(),
+        };
+        let start_dir = String::new();
+        let mut config = Config::default();
+        config.accounts.push(Account::new_sftp("files", SftpConfig { login, start_dir }));
+        config.last_account = Some(config.accounts[0].id);
+        let core = CoreHandle::start(std::sync::Arc::new(|| {}), &home.path().join("t.db"), paths).unwrap();
+        let store = ConfigStore::new(home.path().join("config.toml"));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::new(core, store, Ok(config), ssh);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let text = loop {
+            let text = frame(&ctx, &mut app);
+            if text.contains("cannot connect to 127.0.0.1:1") {
+                break text;
+            }
+            assert!(std::time::Instant::now() < deadline, "{text}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        expect(&text, &["files", "Not connected."]);
+        assert!(!text.contains("Bucket properties") && !text.contains("Web URLs") && !text.contains("Headers"));
+
+        // As if connected.
+        app.buckets_error = None;
+        app.buckets = vec![BucketInfo {
+            name: String::new(),
+            created: None,
+            region: None,
+            home: Some("home/joe/".into()),
+        }];
+        app.navigate(String::new(), "home/joe/".into());
+        expect(&frame(&ctx, &mut app), &["Home", "/home/joe/", "Permissions"]);
+
+        app.context_at = Some(egui::pos2(400.0, 200.0));
+        expect(&frame(&ctx, &mut app), &["Download…", "Rename…"]);
+        app.context_at = None;
+
+        app.edit_account(app.active_account().cloned());
+        expect(&frame(&ctx, &mut app), &["Edit Account", "Private key file", "~/.ssh/none", "Start folder:"]);
+        app.dialogs.edit = None;
+
+        app.dialogs.import = Some(ImportSsh::new(sftp::hosts(&app.ssh_dir)));
+        expect(
+            &frame(&ctx, &mut app),
+            &["Import from SSH config", "joe@web.example.com", "not supported"],
+        );
+        app.dialogs.import = None;
+
+        app.config.accounts.push(Account::new("s3", AccountKind::AmazonS3));
+        app.edit_account(app.config.accounts.last().cloned());
+        expect(&frame(&ctx, &mut app), &["Access Key ID:", "Use path-style addressing"]);
+    }
+
+    #[test]
+    fn typed_folders() {
+        let key = |text| typed_folder(text, "home/me/");
+        assert_eq!(key("/var/log"), "var/log/");
+        assert_eq!(key(" / "), "");
+        assert_eq!(key("~"), "home/me/");
+        assert_eq!(key("~/a b/"), "home/me/a b/");
+        assert_eq!(key("~x"), "~x/");
     }
 }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/s3ops-core", "crates/s3ops-gui"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/iintothewind/s3ops"
@@ -11,6 +11,7 @@ repository = "https://github.com/iintothewind/s3ops"
 [workspace.dependencies]
 s3ops-core = { path = "crates/s3ops-core" }
 argon2 = "0.6"
+async-trait = "0.1"
 aws-sdk-s3 = { version = "1.163", features = ["behavior-version-latest"] }
 base64 = "0.23"
 bytes = "1"
@@ -25,9 +26,12 @@ directories = "6"
 eframe = "0.38"
 egui-phosphor = "0.15"
 egui_extras = "0.38"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 globset = "0.4"
 percent-encoding = "2"
+russh = { version = "0.67", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "hash-sha1", "key-encryption", "key-rsa"] }
+russh-sftp = "4"
 rusqlite = { version = "0.43", features = ["bundled"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

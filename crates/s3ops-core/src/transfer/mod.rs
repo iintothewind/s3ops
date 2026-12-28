@@ -2,28 +2,27 @@
 
 mod body;
 mod conflict;
-mod copy;
-mod delete;
-mod download;
+mod job;
 mod journal;
+pub(crate) mod local;
 mod manager;
 mod plan;
 mod retry;
-mod upload;
 
 use std::fmt;
 use std::path::PathBuf;
 
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-
+pub(crate) use body::ProgressBody;
 pub use body::RateLimiter;
-pub(crate) use journal::Journal;
+pub(crate) use job::{DownloadJob, Job, UploadJob};
+pub(crate) use journal::{Journal, Progress};
 pub(crate) use manager::{Manager, ManagerHandle, Msg, Restored};
 pub use plan::{
     CopyEntry, DownloadEntry, MAX_PARTS, MIB, UploadEntry, chunk_size, copy_blocker, copy_target, download_target,
     numbered_name, part_size, parts, upload_entries,
 };
-pub use retry::{backoff_cap, retryable_response};
+pub use retry::backoff_cap;
+pub(crate) use retry::{RetryNote, backoff};
 
 pub type TaskId = u64;
 
@@ -117,15 +116,8 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    fn error(e: impl fmt::Display) -> Self {
+    pub(crate) fn error(e: impl fmt::Display) -> Self {
         Self::Error(e.to_string())
-    }
-
-    fn sdk<E>(e: SdkError<E>) -> Self
-    where
-        E: ProvideErrorMetadata + std::error::Error + 'static,
-    {
-        Self::Error(crate::s3::s3_error(e).to_string())
     }
 }
 

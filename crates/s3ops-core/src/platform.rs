@@ -5,7 +5,9 @@ use std::io;
 use std::path::PathBuf;
 
 use directories::ProjectDirs;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 
+use crate::sftp::SshPaths;
 use crate::{CoreError, Result};
 
 /// Writes all of `buf` at `offset` without relying on a shared file cursor, so concurrent
@@ -83,6 +85,42 @@ impl AppPaths {
 
     pub fn journal_file(&self) -> PathBuf {
         self.data_dir.join("transfers.db")
+    }
+
+    /// The user's `~/.ssh` and the file for host keys accepted in s3ops.
+    pub fn ssh(&self) -> Result<SshPaths> {
+        let dirs = directories::BaseDirs::new().ok_or(CoreError::NoHomeDir)?;
+        Ok(SshPaths {
+            ssh_dir: dirs.home_dir().join(".ssh"),
+            known_hosts: self.data_dir.join("known_hosts"),
+        })
+    }
+}
+
+/// Connection to an SSH agent of whatever kind the OS offers.
+pub(crate) type SshAgent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
+
+/// The agent at `socket`, or the default one: `SSH_AUTH_SOCK`; on Windows the OpenSSH agent
+/// service, then Pageant. `None` when no agent answers.
+pub(crate) async fn ssh_agent(socket: Option<&str>) -> Option<SshAgent> {
+    let socket = match socket {
+        Some("none") => return None,
+        Some("SSH_AUTH_SOCK") | None => std::env::var("SSH_AUTH_SOCK").ok().filter(|s| !s.is_empty()),
+        Some(path) => Some(path.to_owned()),
+    };
+    #[cfg(unix)]
+    {
+        Some(AgentClient::connect_uds(socket?).await.ok()?.dynamic())
+    }
+    #[cfg(windows)]
+    {
+        let explicit = socket.is_some();
+        let pipe = socket.unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_owned());
+        match AgentClient::connect_named_pipe(&pipe).await {
+            Ok(agent) => Some(agent.dynamic()),
+            Err(_) if explicit => None,
+            Err(_) => Some(AgentClient::connect_pageant().await.ok()?.dynamic()),
+        }
     }
 }
 

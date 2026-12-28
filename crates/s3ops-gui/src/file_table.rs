@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{self, Align, Button, Layout, Modifiers, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
 use s3ops_core::format::{file_type, human_size, local_time};
-use s3ops_core::s3::{ObjectInfo, Page, child_name};
+use s3ops_core::storage::{ObjectInfo, Page, child_name};
 
 use crate::theme;
 use crate::theme::icons;
@@ -113,6 +113,8 @@ pub struct FileTable {
     files: usize,
     folders: usize,
     bytes: u64,
+    /// The last column holds file permissions (SFTP) instead of the storage class.
+    pub permissions: bool,
 }
 
 impl FileTable {
@@ -326,6 +328,10 @@ impl FileTable {
             .column(Column::remainder().at_least(90.0).clip(true))
             .header(row_height, |mut header| {
                 for (column, title) in COLUMNS {
+                    let title = match column {
+                        SortColumn::Class if self.permissions => "Permissions",
+                        _ => title,
+                    };
                     header.col(|ui| {
                         let arrow = match self.sort {
                             Some((c, true)) if c == column => format!(" {}", icons::CARET_UP),

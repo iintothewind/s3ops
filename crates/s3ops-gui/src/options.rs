@@ -180,7 +180,7 @@ pub struct OptionsDialog {
     base: Settings,
     texts: Vec<String>,
     use_acceleration: bool,
-    /// Empty = the OS Downloads directory.
+    /// Empty = the home directory.
     default_dir: String,
     theme: ThemeChoice,
     pub save_error: Option<String>,
@@ -294,7 +294,7 @@ impl OptionsDialog {
                     if self.tab == Tab::Download {
                         ui.label("Default folder");
                         let mut edit = TextEdit::singleline(&mut self.default_dir)
-                            .hint_text("OS Downloads folder")
+                            .hint_text("Home folder")
                             .desired_width(260.0);
                         if issue("download.default_dir").is_some() {
                             edit = edit.text_color(theme::error(ui));
