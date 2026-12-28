@@ -4,28 +4,22 @@
 //! overwritten without asking; no data passes through this machine.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::types::CompletedPart;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
-use super::plan::{MIB, part_size, parts};
 use super::retry::with_retry;
 use super::upload::MultipartUpload;
-use super::{CopyTarget, Failure, TaskInfo, TaskKind};
+use super::{S3Session, encode_key};
 use crate::config::NetworkSettings;
-use crate::s3::{S3Session, encode_key};
+use crate::transfer::{CopyTarget, Failure, Job, MIB, TaskKind, part_size, parts};
 
-/// Shared per-task state handed to the worker.
 pub(super) struct ObjectCopy {
     pub session: Arc<S3Session>,
-    pub task: TaskInfo,
-    pub progress: Arc<AtomicU64>,
-    pub cancel: CancellationToken,
-    pub warn: Box<dyn Fn(String) + Send + Sync>,
+    pub job: Job,
 }
 
 /// What the source HeadObject gives a multipart copy: size and ETag drive the parts, the rest is
@@ -43,16 +37,16 @@ struct SourceMeta {
 
 impl ObjectCopy {
     pub async fn run(self) -> Result<(), Failure> {
-        let dest = self.task.dest.clone().expect("copy tasks have a destination");
+        let dest = self.job.task.dest.clone().expect("copy tasks have a destination");
         // Client of the bucket the copy lands in; cross-region copies are handled server-side.
         let client = self.session.bucket_client(&dest.bucket).await.map_err(Failure::error)?;
         let settings = self.session.settings().clone();
         let net = &settings.network;
-        let source = format!("{}/{}", self.task.bucket, encode_key(&self.task.key));
+        let source = format!("{}/{}", self.job.task.bucket, encode_key(&self.job.task.key));
 
         // No existence check on the destination (no HeadObject): it is simply overwritten.
         let threshold = u64::from(settings.upload.multipart_threshold_mib) * MIB;
-        if self.task.size == 0 || self.task.size < threshold {
+        if self.job.task.size == 0 || self.job.task.size < threshold {
             let copy = with_retry(
                 net,
                 || {
@@ -66,14 +60,14 @@ impl ObjectCopy {
                 |_| {},
             );
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Failure::Cancelled),
+                () = self.job.cancel.cancelled() => return Err(Failure::Cancelled),
                 r = copy => r.map(drop)?,
             }
-            self.progress.store(self.task.size, Ordering::Relaxed);
+            self.job.progress.store(self.job.task.size, Ordering::Relaxed);
         } else {
             let (upload_id, meta) = self.create_dest_multipart(&client, &dest.bucket, &dest.key).await?;
             let result = tokio::select! {
-                () = self.cancel.cancelled() => Err(Failure::Cancelled),
+                () = self.job.cancel.cancelled() => Err(Failure::Cancelled),
                 r = self.copy_parts(&client, &dest.bucket, &dest.key, &source, &upload_id, &meta) => r,
             };
             MultipartUpload {
@@ -83,11 +77,11 @@ impl ObjectCopy {
                 key: &dest.key,
                 upload_id: &upload_id,
             }
-            .finish(result, &self.cancel, &*self.warn)
+            .finish(result, &self.job.cancel, &*self.job.warn)
             .await?;
         }
 
-        if self.task.kind == TaskKind::Move {
+        if self.job.task.kind == TaskKind::Move {
             self.delete_source(net, &dest).await?;
         }
         Ok(())
@@ -103,7 +97,7 @@ impl ObjectCopy {
         let net = &self.session.settings().network;
         let src_client = self
             .session
-            .bucket_client(&self.task.bucket)
+            .bucket_client(&self.job.task.bucket)
             .await
             .map_err(Failure::error)?;
         let head = with_retry(
@@ -111,8 +105,8 @@ impl ObjectCopy {
             || {
                 src_client
                     .head_object()
-                    .bucket(&self.task.bucket)
-                    .key(&self.task.key)
+                    .bucket(&self.job.task.bucket)
+                    .key(&self.job.task.key)
                     .send()
             },
             |_| {},
@@ -178,7 +172,7 @@ impl ObjectCopy {
             let source = source.to_owned();
             let upload_id = upload_id.to_owned();
             let etag = meta.etag.clone();
-            let progress = self.progress.clone();
+            let progress = self.job.progress.clone();
             let permits = permits.clone();
             let net_settings = settings.clone();
             jobs.spawn(async move {
@@ -221,7 +215,7 @@ impl ObjectCopy {
     async fn delete_source(&self, net: &NetworkSettings, dest: &CopyTarget) -> Result<(), Failure> {
         let client = self
             .session
-            .bucket_client(&self.task.bucket)
+            .bucket_client(&self.job.task.bucket)
             .await
             .map_err(Failure::error)?;
         let delete = with_retry(
@@ -229,14 +223,14 @@ impl ObjectCopy {
             || {
                 client
                     .delete_object()
-                    .bucket(&self.task.bucket)
-                    .key(&self.task.key)
+                    .bucket(&self.job.task.bucket)
+                    .key(&self.job.task.key)
                     .send()
             },
             |_| {},
         );
         tokio::select! {
-            () = self.cancel.cancelled() => return Err(Failure::Cancelled),
+            () = self.job.cancel.cancelled() => return Err(Failure::Cancelled),
             r = delete => r.map(drop).map_err(|e| Failure::Error(format!(
                 "copied to {}/{}, but deleting the source failed: {}", dest.bucket, dest.key, e)))?,
         }

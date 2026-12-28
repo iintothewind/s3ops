@@ -30,6 +30,13 @@ fn main() -> eframe::Result {
         .map_err(|e| eprintln!("s3ops: file log disabled: {e}"))
         .ok();
     let journal_file = paths.journal_file();
+    let ssh = match paths.ssh() {
+        Ok(ssh) => ssh,
+        Err(e) => {
+            eprintln!("s3ops: {e}");
+            std::process::exit(1);
+        }
+    };
     let store = ConfigStore::new(paths.config_file);
     let loaded = store.load().map_err(|e| e.to_string());
 
@@ -60,8 +67,8 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             theme::install(&ctx);
             theme::apply(&ctx, theme_choice);
-            let core = CoreHandle::start(Arc::new(move || ctx.request_repaint()), &journal_file)?;
-            Ok(Box::new(app::App::new(core, store, loaded)))
+            let core = CoreHandle::start(Arc::new(move || ctx.request_repaint()), &journal_file, ssh.clone())?;
+            Ok(Box::new(app::App::new(core, store, loaded, ssh.ssh_dir)))
         }),
     )
 }

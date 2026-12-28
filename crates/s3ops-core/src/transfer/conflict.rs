@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::download::part_path;
+use super::local::part_path;
 use super::manager::Msg;
 use super::plan::numbered_name;
 use super::{ConflictChoice, Failure, TaskId};

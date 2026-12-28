@@ -1,4 +1,4 @@
-//! Account key storage (ACC-6): OS credential store by default, or master-password encryption
+//! Account secret storage (ACC-6): OS credential store by default, or master-password encryption
 //! (Argon2id → XChaCha20-Poly1305) with the ciphertext kept in `config.toml`.
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -40,18 +40,6 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-#[derive(Serialize)]
-struct WireRef<'a> {
-    access_key: &'a str,
-    secret_key: &'a str,
-}
-
-#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
-struct WireOwned {
-    access_key: String,
-    secret_key: String,
-}
-
 impl Credentials {
     pub fn new(access_key: impl Into<String>, secret_key: impl Into<SecretString>) -> Self {
         Self {
@@ -59,27 +47,84 @@ impl Credentials {
             secret_key: secret_key.into(),
         }
     }
+}
 
-    /// JSON `{access_key, secret_key}` as stored in the keyring and inside the ciphertext.
-    fn to_json(&self) -> Zeroizing<String> {
-        let wire = WireRef {
-            access_key: &self.access_key,
-            secret_key: self.secret_key.expose(),
-        };
-        Zeroizing::new(serde_json::to_string(&wire).expect("serializing two strings cannot fail"))
-    }
+/// What an account authenticates with. Everything that is not secret (user name, key file, …)
+/// is part of the account's config instead.
+#[derive(Clone, Debug)]
+pub enum Secret {
+    S3Keys(Credentials),
+    /// Password of a login.
+    Password(SecretString),
+    /// Passphrase of a private key file.
+    Passphrase(SecretString),
+    /// Nothing secret is stored, see [`SecretRef::None`].
+    None,
+}
 
-    fn from_json(bytes: &[u8]) -> Result<Self> {
-        let mut wire: WireOwned = serde_json::from_slice(bytes)
-            .map_err(|e| CoreError::Crypto(format!("stored credentials are malformed: {e}")))?;
-        Ok(Self::new(
-            std::mem::take(&mut wire.access_key),
-            std::mem::take(&mut wire.secret_key),
-        ))
+impl From<Credentials> for Secret {
+    fn from(keys: Credentials) -> Self {
+        Self::S3Keys(keys)
     }
 }
 
-/// Master-password ciphertext of the credentials JSON; all fields base64.
+/// JSON kept in the keyring and inside the ciphertext, told apart by its fields. The S3 form
+/// `{access_key, secret_key}` is what every version so far has written.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireRef<'a> {
+    S3Keys { access_key: &'a str, secret_key: &'a str },
+    Password { password: &'a str },
+    Passphrase { passphrase: &'a str },
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct WireOwned {
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    password: Option<String>,
+    passphrase: Option<String>,
+}
+
+impl Secret {
+    /// `None` for [`Secret::None`], which is never stored.
+    fn to_json(&self) -> Option<Zeroizing<String>> {
+        let wire = match self {
+            Self::None => return None,
+            Self::S3Keys(keys) => WireRef::S3Keys {
+                access_key: &keys.access_key,
+                secret_key: keys.secret_key.expose(),
+            },
+            Self::Password(password) => WireRef::Password {
+                password: password.expose(),
+            },
+            Self::Passphrase(passphrase) => WireRef::Passphrase {
+                passphrase: passphrase.expose(),
+            },
+        };
+        Some(Zeroizing::new(
+            serde_json::to_string(&wire).expect("serializing strings cannot fail"),
+        ))
+    }
+
+    fn from_json(bytes: &[u8]) -> Result<Self> {
+        let malformed = |why: String| CoreError::Crypto(format!("stored credentials are malformed: {why}"));
+        let mut wire: WireOwned = serde_json::from_slice(bytes).map_err(|e| malformed(e.to_string()))?;
+        match (
+            wire.access_key.take(),
+            wire.secret_key.take(),
+            wire.password.take(),
+            wire.passphrase.take(),
+        ) {
+            (Some(access_key), Some(secret_key), None, None) => Ok(Credentials::new(access_key, secret_key).into()),
+            (None, None, Some(password), None) => Ok(Self::Password(password.into())),
+            (None, None, None, Some(passphrase)) => Ok(Self::Passphrase(passphrase.into())),
+            _ => Err(malformed("unexpected fields".into())),
+        }
+    }
+}
+
+/// Master-password ciphertext of the secret JSON; all fields base64.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MasterSealed {
     pub salt: String,
@@ -105,17 +150,18 @@ fn cipher(password: &str, salt: &[u8]) -> Result<XChaCha20Poly1305> {
     XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(crypto_err)
 }
 
-/// Encrypts `creds` with a fresh random salt and nonce.
-pub fn seal(password: &str, creds: &Credentials) -> Result<MasterSealed> {
+/// Encrypts `secret` with a fresh random salt and nonce.
+pub fn seal(password: &str, secret: &Secret) -> Result<MasterSealed> {
     if password.is_empty() {
         return Err(CoreError::Crypto("master password must not be empty".into()));
     }
+    let json = secret.to_json().ok_or_else(|| crypto_err("nothing to encrypt"))?;
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(crypto_err)?;
     getrandom::fill(&mut nonce).map_err(crypto_err)?;
     let ciphertext = cipher(password, &salt)?
-        .encrypt(&XNonce::from(nonce), creds.to_json().as_bytes())
+        .encrypt(&XNonce::from(nonce), json.as_bytes())
         .map_err(crypto_err)?;
     Ok(MasterSealed {
         salt: B64.encode(salt),
@@ -125,7 +171,7 @@ pub fn seal(password: &str, creds: &Credentials) -> Result<MasterSealed> {
 }
 
 /// Decrypts `sealed`; an authentication failure is reported as [`CoreError::WrongPassword`].
-pub fn open(password: &str, sealed: &MasterSealed) -> Result<Credentials> {
+pub fn open(password: &str, sealed: &MasterSealed) -> Result<Secret> {
     let corrupt = |what: &str| CoreError::Crypto(format!("stored {what} is corrupt"));
     let salt = B64.decode(&sealed.salt).map_err(|_| corrupt("salt"))?;
     let nonce: [u8; NONCE_LEN] = B64
@@ -139,7 +185,7 @@ pub fn open(password: &str, sealed: &MasterSealed) -> Result<Credentials> {
             .decrypt(&XNonce::from(nonce), ciphertext.as_slice())
             .map_err(|_| CoreError::WrongPassword)?,
     );
-    Credentials::from_json(&plaintext)
+    Secret::from_json(&plaintext)
 }
 
 fn keyring_err(e: keyring::Error) -> CoreError {
@@ -150,13 +196,14 @@ fn entry(id: Uuid) -> Result<keyring::v1::Entry> {
     keyring::v1::Entry::new(KEYRING_SERVICE, &id.to_string()).map_err(keyring_err)
 }
 
-fn keyring_store(id: Uuid, creds: &Credentials) -> Result<()> {
-    entry(id)?.set_password(&creds.to_json()).map_err(keyring_err)
+fn keyring_store(id: Uuid, secret: &Secret) -> Result<()> {
+    let json = secret.to_json().ok_or_else(|| crypto_err("nothing to store"))?;
+    entry(id)?.set_password(&json).map_err(keyring_err)
 }
 
-fn keyring_load(id: Uuid) -> Result<Credentials> {
+fn keyring_load(id: Uuid) -> Result<Secret> {
     match entry(id)?.get_password() {
-        Ok(json) => Credentials::from_json(Zeroizing::new(json).as_bytes()),
+        Ok(json) => Secret::from_json(Zeroizing::new(json).as_bytes()),
         Err(keyring::Error::NoEntry) => Err(CoreError::SecretMissing),
         Err(e) => Err(keyring_err(e)),
     }
@@ -169,7 +216,7 @@ fn keyring_delete(id: Uuid) -> Result<()> {
     }
 }
 
-/// Target storage mode when saving an account's keys.
+/// Target storage mode when saving an account's secret.
 #[derive(Clone, Copy, Debug)]
 pub enum StorageMode<'a> {
     Keyring,
@@ -188,40 +235,45 @@ impl Obsolete {
     }
 }
 
-/// Stores `creds` in the requested mode and updates `account.secret`; the caller saves the
+/// Stores `secret` in the requested mode and updates `account.secret`; the caller saves the
 /// config and then purges the returned [`Obsolete`] copy. Switching master → keyring needs no
 /// purge: the ciphertext disappears with the config save.
-pub fn store_credentials(account: &mut Account, creds: &Credentials, mode: StorageMode<'_>) -> Result<Obsolete> {
+pub fn store_secret(account: &mut Account, secret: &Secret, mode: StorageMode<'_>) -> Result<Obsolete> {
+    let was_keyring = account.secret == SecretRef::Keyring;
+    if matches!(secret, Secret::None) {
+        account.secret = SecretRef::None;
+        return Ok(Obsolete(was_keyring.then_some(account.id)));
+    }
     match mode {
         StorageMode::Keyring => {
-            keyring_store(account.id, creds)?;
+            keyring_store(account.id, secret)?;
             account.secret = SecretRef::Keyring;
             Ok(Obsolete(None))
         }
         StorageMode::Master { password } => {
-            let sealed = seal(password, creds)?;
-            let was_keyring = account.secret == SecretRef::Keyring;
+            let sealed = seal(password, secret)?;
             account.secret = SecretRef::Master(sealed);
             Ok(Obsolete(was_keyring.then_some(account.id)))
         }
     }
 }
 
-/// Loads the account's keys. Master-mode accounts need `password`, else
+/// Loads the account's secret. Master-mode accounts need `password`, else
 /// [`CoreError::NeedPassword`].
-pub fn load_credentials(account: &Account, password: Option<&str>) -> Result<Credentials> {
+pub fn load_secret(account: &Account, password: Option<&str>) -> Result<Secret> {
     match &account.secret {
         SecretRef::Keyring => keyring_load(account.id),
         SecretRef::Master(sealed) => open(password.ok_or(CoreError::NeedPassword)?, sealed),
+        SecretRef::None => Ok(Secret::None),
     }
 }
 
-/// Deletes the stored keys of a removed account (ACC-3). Master-mode ciphertext is removed with
+/// Deletes the stored secret of a removed account (ACC-3). Master-mode ciphertext is removed with
 /// the account entry itself.
-pub fn delete_credentials(account: &Account) -> Result<()> {
+pub fn delete_secret(account: &Account) -> Result<()> {
     match account.secret {
         SecretRef::Keyring => keyring_delete(account.id),
-        SecretRef::Master(_) => Ok(()),
+        SecretRef::Master(_) | SecretRef::None => Ok(()),
     }
 }
 
@@ -230,14 +282,45 @@ mod tests {
     use super::*;
     use crate::config::AccountKind;
 
-    fn creds() -> Credentials {
-        Credentials::new("AKIATESTKEY0000", "test/secret+key=密")
+    fn creds() -> Secret {
+        Credentials::new("AKIATESTKEY0000", "test/secret+key=密").into()
+    }
+
+    fn keys(secret: Secret) -> Credentials {
+        match secret {
+            Secret::S3Keys(keys) => keys,
+            other => panic!("not S3 keys: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stored_json_keeps_the_s3_format_and_tells_secrets_apart() {
+        assert_eq!(
+            Secret::from(Credentials::new("AK", "SK")).to_json().unwrap().as_str(),
+            r#"{"access_key":"AK","secret_key":"SK"}"#
+        );
+        let old = Secret::from_json(br#"{"access_key":"AK","secret_key":"SK"}"#).unwrap();
+        assert_eq!(keys(old).secret_key.expose(), "SK");
+
+        let password = Secret::Password("p\"w".to_owned().into());
+        let back = Secret::from_json(password.to_json().unwrap().as_bytes()).unwrap();
+        assert!(matches!(back, Secret::Password(p) if p.expose() == "p\"w"));
+        let passphrase = Secret::Passphrase("pp".to_owned().into());
+        let back = Secret::from_json(passphrase.to_json().unwrap().as_bytes()).unwrap();
+        assert!(matches!(back, Secret::Passphrase(p) if p.expose() == "pp"));
+
+        for bad in ["{}", r#"{"access_key":"AK"}"#, r#"{"password":"a","passphrase":"b"}"#] {
+            assert!(
+                matches!(Secret::from_json(bad.as_bytes()), Err(CoreError::Crypto(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
     fn seal_open_round_trip() {
         let sealed = seal("correct horse", &creds()).unwrap();
-        let back = open("correct horse", &sealed).unwrap();
+        let back = keys(open("correct horse", &sealed).unwrap());
         assert_eq!(back.access_key, "AKIATESTKEY0000");
         assert_eq!(back.secret_key.expose(), "test/secret+key=密");
         assert!(!sealed.ciphertext.contains("AKIATESTKEY0000"));
@@ -285,18 +368,18 @@ mod tests {
     #[test]
     fn switching_keyring_account_to_master_marks_keyring_copy_obsolete() {
         let mut account = Account::new("a", AccountKind::AmazonS3);
-        let obsolete = store_credentials(&mut account, &creds(), StorageMode::Master { password: "pw" }).unwrap();
+        let obsolete = store_secret(&mut account, &creds(), StorageMode::Master { password: "pw" }).unwrap();
         assert_eq!(obsolete.0, Some(account.id));
         assert!(matches!(account.secret, SecretRef::Master(_)));
 
-        assert!(matches!(load_credentials(&account, None), Err(CoreError::NeedPassword)));
+        assert!(matches!(load_secret(&account, None), Err(CoreError::NeedPassword)));
         assert_eq!(
-            load_credentials(&account, Some("pw")).unwrap().access_key,
+            keys(load_secret(&account, Some("pw")).unwrap()).access_key,
             "AKIATESTKEY0000"
         );
 
         // Already master: re-sealing leaves nothing in the keyring to purge.
-        let again = store_credentials(&mut account, &creds(), StorageMode::Master { password: "pw2" }).unwrap();
+        let again = store_secret(&mut account, &creds(), StorageMode::Master { password: "pw2" }).unwrap();
         assert_eq!(again.0, None);
     }
 
@@ -307,24 +390,24 @@ mod tests {
         assert!(crate::platform::secret_backend_available());
         let mut account = Account::new("keyring-test", AccountKind::AmazonS3);
 
-        store_credentials(&mut account, &creds(), StorageMode::Keyring)
+        store_secret(&mut account, &creds(), StorageMode::Keyring)
             .unwrap()
             .purge()
             .unwrap();
-        let loaded = load_credentials(&account, None).unwrap();
+        let loaded = keys(load_secret(&account, None).unwrap());
         assert_eq!(loaded.secret_key.expose(), "test/secret+key=密");
 
-        store_credentials(&mut account, &creds(), StorageMode::Master { password: "pw" })
+        store_secret(&mut account, &creds(), StorageMode::Master { password: "pw" })
             .unwrap()
             .purge()
             .unwrap();
         assert!(matches!(keyring_load(account.id), Err(CoreError::SecretMissing)));
 
-        store_credentials(&mut account, &creds(), StorageMode::Keyring)
+        store_secret(&mut account, &creds(), StorageMode::Keyring)
             .unwrap()
             .purge()
             .unwrap();
-        delete_credentials(&account).unwrap();
+        delete_secret(&account).unwrap();
         assert!(matches!(keyring_load(account.id), Err(CoreError::SecretMissing)));
     }
 }

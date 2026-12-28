@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use s3ops_core::events::{Command, ReqId};
-use s3ops_core::s3::Page;
+use s3ops_core::storage::Page;
 
 /// Pages kept in memory per prefix; older ones are re-fetched from their stored token.
 pub const MAX_CACHED_PAGES: usize = 20;

@@ -11,9 +11,9 @@ use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials as SdkCredentials, Region, RequestChecksumCalculation};
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 
-use super::{BucketInfo, ObjectInfo, Page};
 use crate::config::{Account, AccountKind, Settings};
 use crate::secrets::Credentials;
+use crate::storage::{BucketInfo, Matcher, ObjectInfo, OnObjects, Page, SearchChunk};
 use crate::{CoreError, Result};
 
 /// S3 caps one ListObjectsV2 response at 1000 keys.
@@ -125,6 +125,7 @@ impl S3Session {
                     name: name.to_owned(),
                     created: b.creation_date().map(|d| d.secs()),
                     region: b.bucket_region().map(str::to_owned),
+                    home: None,
                 });
             }
             token = out.continuation_token().filter(|t| !t.is_empty()).map(str::to_owned);
@@ -213,13 +214,8 @@ impl S3Session {
     }
 
     /// Every key under `prefix` (no delimiter), one ListObjectsV2 call at a time (FIL-3,
-    /// FIL-4). `on_page(objects, last)` returns false to stop early.
-    pub(crate) async fn list_flat(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        mut on_page: impl FnMut(&[aws_sdk_s3::types::Object], bool) -> bool,
-    ) -> Result<()> {
+    /// FIL-4).
+    pub(crate) async fn list_flat(&self, bucket: &str, prefix: &str, on_objects: OnObjects<'_>) -> Result<()> {
         let client = self.bucket_client(bucket).await?;
         let mut token = None;
         loop {
@@ -236,10 +232,28 @@ impl S3Session {
             } else {
                 None
             };
-            if !on_page(out.contents(), token.is_none()) || token.is_none() {
+            let objects: Vec<ObjectInfo> = out
+                .contents()
+                .iter()
+                .filter(|o| o.key().is_some())
+                .map(object_info)
+                .collect();
+            if !on_objects(&objects, token.is_none()) || token.is_none() {
                 return Ok(());
             }
         }
+    }
+
+    /// Recursive search below `prefix`, see [`crate::storage::search`].
+    pub async fn search(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        matcher: &Matcher,
+        max_results: usize,
+        on_chunk: impl FnMut(SearchChunk) + Send,
+    ) -> Result<()> {
+        crate::storage::search(self, bucket, prefix, matcher, max_results, on_chunk).await
     }
 
     fn remember_region(&self, bucket: &str, region: &str) {
@@ -324,7 +338,7 @@ async fn fill_page(
     }
 }
 
-pub(super) fn object_info(o: &aws_sdk_s3::types::Object) -> ObjectInfo {
+fn object_info(o: &aws_sdk_s3::types::Object) -> ObjectInfo {
     ObjectInfo {
         key: o.key().unwrap_or_default().to_owned(),
         size: o.size().unwrap_or(0).max(0) as u64,
@@ -337,7 +351,7 @@ pub(super) fn object_info(o: &aws_sdk_s3::types::Object) -> ObjectInfo {
 pub fn endpoint_url(account: &Account, region: &str) -> Option<String> {
     let scheme = if account.use_tls { "https" } else { "http" };
     match account.kind {
-        AccountKind::S3Compatible => {
+        AccountKind::S3Compatible | AccountKind::Sftp => {
             let endpoint = account.endpoint.trim().trim_end_matches('/');
             Some(if endpoint.contains("://") {
                 endpoint.to_owned()
@@ -378,7 +392,7 @@ fn shorten(text: String) -> String {
     }
 }
 
-pub(crate) fn s3_error<E>(err: SdkError<E>) -> CoreError
+pub(super) fn s3_error<E>(err: SdkError<E>) -> CoreError
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {
@@ -386,7 +400,7 @@ where
 }
 
 /// `s3_error` without taking the error, for callers that keep it (e.g. to retry).
-pub(crate) fn describe<E>(err: &SdkError<E>) -> CoreError
+pub(super) fn describe<E>(err: &SdkError<E>) -> CoreError
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {

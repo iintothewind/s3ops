@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use s3ops_core::sftp::SshPaths;
 use s3ops_core::events::{Command, Event};
 use s3ops_core::logging;
 use s3ops_core::service::CoreHandle;
@@ -14,7 +15,7 @@ fn failed_requests_reach_the_event_log_and_the_file() {
     let dir = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
     let logs = dir.path().join("logs");
     let guard = logging::init(&logs).unwrap();
-    let core = CoreHandle::start(Arc::new(|| {}), &dir.path().join("transfers.db")).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &dir.path().join("transfers.db"), SshPaths::default()).unwrap();
     // No active account: the listing fails.
     core.send(Command::ListPage {
         req_id: 1,

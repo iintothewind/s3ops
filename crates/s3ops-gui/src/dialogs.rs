@@ -2,11 +2,15 @@
 //! delete confirmation (ACC-3).
 
 use eframe::egui::{self, ComboBox, Id, Modal, RichText, TextEdit};
-use s3ops_core::config::{AWS_ENDPOINT, Account, AccountKind, Config, DEFAULT_REGION, SecretRef};
+use s3ops_core::config::{
+    AWS_ENDPOINT, Account, AccountKind, Config, DEFAULT_REGION, SecretRef, SftpConfig, SftpLogin,
+};
 use s3ops_core::events::ReqId;
 use s3ops_core::format::local_time;
-use s3ops_core::s3::{MAX_PRESIGN_SECS, PropValue, UrlInfo, UrlStatus, folder_key, renamed_key};
-use s3ops_core::secrets::Credentials;
+use s3ops_core::s3::{MAX_PRESIGN_SECS, PropValue, UrlInfo, UrlStatus};
+use s3ops_core::secrets::{Credentials, Secret};
+use s3ops_core::sftp::{Host, HostKey};
+use s3ops_core::storage::{folder_key, renamed_key};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -16,6 +20,7 @@ fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::AmazonS3 => "Amazon S3",
         AccountKind::S3Compatible => "S3 Compatible",
+        AccountKind::Sftp => "SFTP (SSH)",
     }
 }
 
@@ -28,6 +33,8 @@ pub struct ManageAccounts {
 
 pub enum ManageAction {
     Add,
+    /// Import hosts of `~/.ssh/config`.
+    Import,
     Edit(Uuid),
     Delete(Uuid),
     Close,
@@ -67,6 +74,9 @@ impl ManageAccounts {
                 if ui.button("Add").clicked() {
                     action = Some(ManageAction::Add);
                 }
+                if ui.button("Import from SSH config…").clicked() {
+                    action = Some(ManageAction::Import);
+                }
                 if ui.add_enabled(selected.is_some(), egui::Button::new("Edit")).clicked() {
                     action = selected.map(ManageAction::Edit);
                 }
@@ -89,6 +99,192 @@ impl ManageAccounts {
 
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginKind {
+    Password,
+    Key,
+    SshConfig,
+}
+
+impl LoginKind {
+    const ALL: [Self; 3] = [Self::Password, Self::Key, Self::SshConfig];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Password => "User name and password",
+            Self::Key => "Private key file",
+            Self::SshConfig => "Host from ~/.ssh/config",
+        }
+    }
+}
+
+/// SFTP part of the account form.
+struct SftpForm {
+    login: LoginKind,
+    host: String,
+    port: String,
+    user: String,
+    key_file: String,
+    host_alias: String,
+    start_dir: String,
+    /// Password or key passphrase.
+    secret: Zeroizing<String>,
+    /// Hosts of `~/.ssh/config` to choose from.
+    hosts: Vec<Host>,
+}
+
+impl SftpForm {
+    fn new(config: Option<&SftpConfig>, hosts: Vec<Host>) -> Self {
+        let mut form = Self {
+            login: LoginKind::Password,
+            host: String::new(),
+            port: "22".to_owned(),
+            user: String::new(),
+            key_file: String::new(),
+            host_alias: String::new(),
+            start_dir: config.map(|c| c.start_dir.clone()).unwrap_or_default(),
+            secret: Zeroizing::default(),
+            hosts,
+        };
+        match config.map(|c| &c.login) {
+            None => {}
+            Some(SftpLogin::Password { host, port, user }) => {
+                (form.host, form.port, form.user) = (host.clone(), port.to_string(), user.clone());
+            }
+            Some(SftpLogin::Key {
+                host,
+                port,
+                user,
+                key_file,
+            }) => {
+                form.login = LoginKind::Key;
+                (form.host, form.port, form.user) = (host.clone(), port.to_string(), user.clone());
+                form.key_file.clone_from(key_file);
+            }
+            Some(SftpLogin::SshConfig { host_alias }) => {
+                form.login = LoginKind::SshConfig;
+                form.host_alias.clone_from(host_alias);
+            }
+        }
+        form
+    }
+
+    fn config(&self) -> SftpConfig {
+        let text = |s: &str| s.trim().to_owned();
+        // An invalid port becomes 0, which validation reports.
+        let (host, port, user) = (text(&self.host), self.port.trim().parse().unwrap_or(0), text(&self.user));
+        SftpConfig {
+            login: match self.login {
+                LoginKind::Password => SftpLogin::Password { host, port, user },
+                LoginKind::Key => SftpLogin::Key {
+                    host,
+                    port,
+                    user,
+                    key_file: text(&self.key_file),
+                },
+                LoginKind::SshConfig => SftpLogin::SshConfig {
+                    host_alias: text(&self.host_alias),
+                },
+            },
+            start_dir: text(&self.start_dir),
+        }
+    }
+
+    fn rows(&mut self, ui: &mut egui::Ui, show_secret: &mut bool, unchanged: &str) {
+        ui.label("Log in with:");
+        ComboBox::from_id_salt("sftp_login")
+            .selected_text(self.login.label())
+            .width(320.0)
+            .show_ui(ui, |ui| {
+                for login in LoginKind::ALL {
+                    ui.selectable_value(&mut self.login, login, login.label());
+                }
+            });
+        ui.end_row();
+        let line = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str| {
+            ui.label(label);
+            ui.add(TextEdit::singleline(text).hint_text(hint).desired_width(320.0));
+            ui.end_row();
+        };
+        if self.login == LoginKind::SshConfig {
+            ui.label("Host:");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.host_alias)
+                        .hint_text("alias in ~/.ssh/config")
+                        .desired_width(240.0),
+                );
+                ui.menu_button("Choose", |ui| {
+                    if self.hosts.is_empty() {
+                        ui.weak("~/.ssh/config lists no hosts");
+                    }
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for host in &self.hosts {
+                            let button = egui::Button::new(&host.alias).shortcut_text(host_address(host));
+                            if ui
+                                .add_enabled(host.proxy.is_none(), button)
+                                .on_disabled_hover_text(PROXY_HINT)
+                                .clicked()
+                            {
+                                self.host_alias.clone_from(&host.alias);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.end_row();
+        } else {
+            line(ui, "Host:", &mut self.host, "server.example.com");
+            line(ui, "Port:", &mut self.port, "22");
+            line(ui, "User name:", &mut self.user, "");
+        }
+        if self.login == LoginKind::Key {
+            ui.label("Private key:");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.key_file)
+                        .hint_text("~/.ssh/id_ed25519")
+                        .desired_width(240.0),
+                );
+                if ui.button("Browse…").clicked()
+                    && let Some(file) = rfd::FileDialog::new().set_title("Private key").pick_file()
+                {
+                    self.key_file = file.display().to_string();
+                }
+            });
+            ui.end_row();
+        }
+        let (label, hint) = match self.login {
+            LoginKind::Password => ("Password:", unchanged),
+            _ if unchanged.is_empty() => ("Key passphrase:", "only if the key is encrypted"),
+            _ => ("Key passphrase:", unchanged),
+        };
+        ui.label(label);
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut *self.secret)
+                    .password(!*show_secret)
+                    .hint_text(hint)
+                    .desired_width(280.0),
+            );
+            ui.toggle_value(show_secret, icons::EYE).on_hover_text("Show / hide");
+        });
+        ui.end_row();
+        line(ui, "Start folder:", &mut self.start_dir, "home folder");
+    }
+}
+
+const PROXY_HINT: &str = "Uses ProxyJump or ProxyCommand, which s3ops does not support";
+
+/// `user@host:port`, the port only when unusual.
+fn host_address(h: &Host) -> String {
+    match h.port {
+        22 => format!("{}@{}", h.user, h.hostname),
+        port => format!("{}@{}:{port}", h.user, h.hostname),
+    }
+}
+
 pub struct EditAccount {
     pub original: Option<Account>,
     name: String,
@@ -101,6 +297,7 @@ pub struct EditAccount {
     use_tls: bool,
     path_style: bool,
     accelerate: bool,
+    sftp: SftpForm,
     use_master: bool,
     master_password: Zeroizing<String>,
     master_confirm: Zeroizing<String>,
@@ -119,12 +316,13 @@ pub enum EditAction {
 /// master password (if master mode).
 pub struct EditOutcome {
     pub account: Account,
-    pub credentials: Option<Credentials>,
+    pub secret: Option<Secret>,
     pub master_password: Option<Zeroizing<String>>,
 }
 
 impl EditAccount {
-    pub fn new(original: Option<Account>, backend_available: bool) -> Self {
+    /// `hosts`: what `~/.ssh/config` offers.
+    pub fn new(original: Option<Account>, backend_available: bool, hosts: Vec<Host>) -> Self {
         let template = original
             .clone()
             .unwrap_or_else(|| Account::new(String::new(), AccountKind::AmazonS3));
@@ -139,6 +337,7 @@ impl EditAccount {
             use_tls: template.use_tls,
             path_style: template.path_style,
             accelerate: template.accelerate == Some(true),
+            sftp: SftpForm::new(template.sftp.as_ref(), hosts),
             use_master: matches!(template.secret, SecretRef::Master(_)) || !backend_available,
             master_password: Zeroizing::default(),
             master_confirm: Zeroizing::default(),
@@ -150,6 +349,9 @@ impl EditAccount {
     }
 
     fn keys_entered(&self) -> bool {
+        if self.kind == AccountKind::Sftp {
+            return !self.sftp.secret.is_empty();
+        }
         !self.access_key.trim().is_empty() || !self.secret_key.is_empty()
     }
 
@@ -160,10 +362,19 @@ impl EditAccount {
             .clone()
             .unwrap_or_else(|| Account::new(String::new(), self.kind));
         account.name = self.name.trim().to_owned();
+        if self.kind == AccountKind::Sftp {
+            return Account {
+                id: account.id,
+                secret: account.secret,
+                bookmarks: account.bookmarks,
+                ..Account::new_sftp(account.name, self.sftp.config())
+            };
+        }
         account.kind = self.kind;
+        account.sftp = None;
         account.endpoint = match self.kind {
             AccountKind::AmazonS3 => AWS_ENDPOINT.to_owned(),
-            AccountKind::S3Compatible => self.endpoint.trim().to_owned(),
+            AccountKind::S3Compatible | AccountKind::Sftp => self.endpoint.trim().to_owned(),
         };
         account.region = self.region.trim().to_owned();
         account.use_tls = self.use_tls;
@@ -172,29 +383,56 @@ impl EditAccount {
         account
     }
 
-    /// Keys typed into the form, if complete.
-    pub fn credentials(&self) -> Result<Option<Credentials>, String> {
+    /// Whether the secret stored for the original account is of the kind the form needs.
+    fn stored_secret_fits(&self) -> bool {
+        let Some(original) = &self.original else { return false };
+        match (&original.sftp, self.kind) {
+            (Some(old), AccountKind::Sftp) => {
+                let password = |l: &SftpLogin| matches!(l, SftpLogin::Password { .. });
+                password(&old.login) == (self.sftp.login == LoginKind::Password)
+            }
+            (None, AccountKind::AmazonS3 | AccountKind::S3Compatible) => true,
+            _ => false,
+        }
+    }
+
+    /// The secret typed into the form, if complete; `None` = keep the stored one.
+    pub fn secret(&self) -> Result<Option<Secret>, String> {
+        if self.kind == AccountKind::Sftp {
+            let typed = self.sftp.secret.as_str();
+            return match self.sftp.login {
+                LoginKind::Password if !typed.is_empty() => Ok(Some(Secret::Password(typed.into()))),
+                _ if self.stored_secret_fits() && typed.is_empty() => Ok(None),
+                LoginKind::Password => Err("Enter the password.".into()),
+                _ if typed.is_empty() => Ok(Some(Secret::None)),
+                _ => Ok(Some(Secret::Passphrase(typed.into()))),
+            };
+        }
+        if !self.keys_entered() && !self.stored_secret_fits() {
+            return Err("Enter the Access Key ID and the Secret Access Key.".into());
+        }
         if !self.keys_entered() {
             return Ok(None);
         }
         if self.access_key.trim().is_empty() || self.secret_key.is_empty() {
             return Err("Enter both the Access Key ID and the Secret Access Key.".into());
         }
-        Ok(Some(Credentials::new(self.access_key.trim(), self.secret_key.as_str())))
+        Ok(Some(Credentials::new(self.access_key.trim(), self.secret_key.as_str()).into()))
     }
 
     /// Validates the storage-related inputs and returns what to store.
     pub fn outcome(&self) -> Result<EditOutcome, String> {
-        let credentials = self.credentials()?;
-        let was_master = matches!(self.original.as_ref().map(|a| &a.secret), Some(SecretRef::Master(_)));
-        match (&self.original, &credentials) {
-            (None, None) => return Err("Enter the Access Key ID and the Secret Access Key.".into()),
-            (Some(_), None) if was_master != self.use_master => {
-                return Err("Re-enter the keys to change how they are stored.".into());
-            }
-            _ => {}
+        let secret = self.secret()?;
+        let was_master = match self.original.as_ref().map(|a| &a.secret) {
+            Some(SecretRef::Master(_)) => Some(true),
+            Some(SecretRef::Keyring) => Some(false),
+            Some(SecretRef::None) | None => None,
+        };
+        if secret.is_none() && was_master.is_some_and(|m| m != self.use_master) {
+            return Err("Re-enter the secret to change how it is stored.".into());
         }
-        let master_password = match (&credentials, self.use_master) {
+        let master_password = match (&secret, self.use_master) {
+            (Some(Secret::None), _) => None,
             (Some(_), true) => {
                 if self.master_password.is_empty() {
                     return Err("Enter a master password.".into());
@@ -208,7 +446,7 @@ impl EditAccount {
         };
         Ok(EditOutcome {
             account: self.account(),
-            credentials,
+            secret,
             master_password,
         })
     }
@@ -233,7 +471,7 @@ impl EditAccount {
                         .selected_text(kind_label(self.kind))
                         .width(320.0)
                         .show_ui(ui, |ui| {
-                            for kind in [AccountKind::AmazonS3, AccountKind::S3Compatible] {
+                            for kind in [AccountKind::AmazonS3, AccountKind::S3Compatible, AccountKind::Sftp] {
                                 ui.selectable_value(&mut self.kind, kind, kind_label(kind));
                             }
                         });
@@ -242,10 +480,18 @@ impl EditAccount {
                         if self.kind == AccountKind::AmazonS3 {
                             self.endpoint = AWS_ENDPOINT.to_owned();
                         }
+                        if before == AccountKind::Sftp && self.region.is_empty() {
+                            self.region = DEFAULT_REGION.to_owned();
+                            self.use_tls = true;
+                        }
                     }
                     ui.end_row();
 
-                    let unchanged = if editing { "(unchanged)" } else { "" };
+                    let unchanged = if self.stored_secret_fits() { "(unchanged)" } else { "" };
+                    if self.kind == AccountKind::Sftp {
+                        self.sftp.rows(ui, &mut self.show_secret, unchanged);
+                        return;
+                    }
                     ui.label("Access Key ID:");
                     ui.add(
                         TextEdit::singleline(&mut self.access_key)
@@ -285,20 +531,22 @@ impl EditAccount {
                 });
 
             ui.add_space(4.0);
-            ui.checkbox(&mut self.use_tls, "Use secure transfer (SSL/TLS)");
-            ui.checkbox(&mut self.path_style, "Use path-style addressing");
-            ui.checkbox(&mut self.accelerate, "Use Transfer Acceleration");
+            if self.kind != AccountKind::Sftp {
+                ui.checkbox(&mut self.use_tls, "Use secure transfer (SSL/TLS)");
+                ui.checkbox(&mut self.path_style, "Use path-style addressing");
+                ui.checkbox(&mut self.accelerate, "Use Transfer Acceleration");
+            }
             ui.add_enabled(
                 backend_available,
-                egui::Checkbox::new(&mut self.use_master, "Encrypt access keys with a master password"),
+                egui::Checkbox::new(&mut self.use_master, "Encrypt the stored secret with a master password"),
             );
             if !backend_available {
                 ui.label(
-                    RichText::new("No OS credential store is available; keys are encrypted with a master password.")
+                    RichText::new("No OS credential store is available; secrets are encrypted with a master password.")
                         .small(),
                 );
             }
-            if self.use_master && (self.keys_entered() || !editing) {
+            if self.use_master && (self.keys_entered() || (!editing && self.kind != AccountKind::Sftp)) {
                 egui::Grid::new("master_grid")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
@@ -353,6 +601,148 @@ impl EditAccount {
             });
         });
         action
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// Turns hosts of `~/.ssh/config` into accounts.
+pub struct ImportSsh {
+    hosts: Vec<(Host, bool)>,
+    pub error: Option<String>,
+}
+
+pub enum ImportAction {
+    Import(Vec<Account>),
+    Cancel,
+}
+
+/// Whether an account already uses this host alias.
+fn imported(config: &Config, alias: &str) -> bool {
+    config.accounts.iter().filter_map(|a| a.sftp.as_ref()).any(|s| {
+        matches!(&s.login, SftpLogin::SshConfig { host_alias } if host_alias == alias)
+    })
+}
+
+/// An account that follows the ssh config; the name is made unique.
+fn import_account(config: &Config, alias: &str) -> Account {
+    let taken = |name: &str| config.accounts.iter().any(|a| a.name.trim().eq_ignore_ascii_case(name));
+    let name = std::iter::once(alias.to_owned())
+        .chain((2..).map(|n| format!("{alias} ({n})")))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| alias.to_owned());
+    let login = SftpLogin::SshConfig {
+        host_alias: alias.to_owned(),
+    };
+    Account::new_sftp(
+        name,
+        SftpConfig {
+            login,
+            start_dir: String::new(),
+        },
+    )
+}
+
+impl ImportSsh {
+    pub fn new(hosts: Vec<Host>) -> Self {
+        Self {
+            hosts: hosts.into_iter().map(|h| (h, false)).collect(),
+            error: None,
+        }
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context, config: &Config) -> Option<ImportAction> {
+        let mut action = None;
+        Modal::new(Id::unique("import_ssh")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Import from SSH config");
+            ui.label("Hosts in ~/.ssh/config. Imported accounts log in with the keys and the SSH agent set there.");
+            ui.add_space(4.0);
+            if self.hosts.is_empty() {
+                ui.weak("No hosts found.");
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::Grid::new("import_ssh_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for (host, chosen) in &mut self.hosts {
+                            let known = imported(config, &host.alias);
+                            let possible = !known && host.proxy.is_none();
+                            ui.add_enabled(possible, egui::Checkbox::new(chosen, &host.alias));
+                            ui.label(host_address(host));
+                            if known {
+                                ui.weak("already added");
+                            } else if host.proxy.is_some() {
+                                ui.weak("needs a proxy: not supported").on_hover_text(PROXY_HINT);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+            if let Some(error) = &self.error {
+                ui.label(RichText::new(error).color(theme::error(ui)));
+            }
+            ui.separator();
+            let count = self.hosts.iter().filter(|(_, chosen)| *chosen).count();
+            ui.horizontal(|ui| {
+                let import = egui::Button::new(format!("Import ({count})"));
+                if ui.add_enabled(count > 0, import).clicked() {
+                    let chosen = self.hosts.iter().filter(|(_, chosen)| *chosen);
+                    action = Some(ImportAction::Import(
+                        chosen.map(|(h, _)| import_account(config, &h.alias)).collect(),
+                    ));
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(ImportAction::Cancel);
+                }
+            });
+        });
+        action
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// First contact with an SSH server: the user decides whether its key is genuine.
+pub struct HostKeyDialog {
+    pub key: HostKey,
+    /// The key came up in Test connection.
+    pub test: bool,
+}
+
+impl HostKeyDialog {
+    /// `Some(true)` = trust.
+    pub fn ui(&self, ctx: &egui::Context) -> Option<bool> {
+        let mut answer = None;
+        Modal::new(Id::unique("host_key")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading("Unknown server");
+            ui.label(format!(
+                "s3ops has not connected to {} (port {}) before and cannot tell whether it is the right server. \
+                 Compare its {} key fingerprint with one from a source you trust:",
+                self.key.host, self.key.port, self.key.algorithm
+            ));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(&self.key.fingerprint).monospace()).selectable(true));
+            ui.add_space(4.0);
+            if self.key.known_otherwise {
+                ui.label(
+                    RichText::new("known_hosts lists this server with keys of another type. Be careful.")
+                        .color(theme::warn(ui)),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Trust and connect").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        answer
     }
 }
 
@@ -468,7 +858,7 @@ impl DeletePrompt {
             ui.label(format!(
                 "Permanently delete {} item(s) from {}?",
                 self.keys.len(),
-                self.bucket
+                if self.bucket.is_empty() { "the server" } else { &self.bucket }
             ));
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 for (name, key) in self.names.iter().zip(&self.keys) {
@@ -496,6 +886,8 @@ impl DeletePrompt {
 pub struct NewFolderDialog {
     pub bucket: String,
     pub prefix: String,
+    /// See `Capabilities::free_names`.
+    free_names: bool,
     name: String,
     error: Option<String>,
     focused: bool,
@@ -507,8 +899,8 @@ pub enum NewFolderAction {
 }
 
 impl NewFolderDialog {
-    pub fn new(bucket: String, prefix: String) -> Self {
-        Self { bucket, prefix, name: String::new(), error: None, focused: false }
+    pub fn new(bucket: String, prefix: String, free_names: bool) -> Self {
+        Self { bucket, prefix, free_names, name: String::new(), error: None, focused: false }
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<NewFolderAction> {
@@ -523,7 +915,11 @@ impl NewFolderDialog {
                 response.request_focus();
                 self.focused = true;
             }
-            ui.weak("Letters, digits, - _ . — use / for nested folders.");
+            ui.weak(if self.free_names {
+                "Use / for nested folders."
+            } else {
+                "Letters, digits, - _ . — use / for nested folders."
+            });
             if let Some(error) = &self.error {
                 ui.label(RichText::new(error).color(theme::error(ui)));
             }
@@ -531,7 +927,7 @@ impl NewFolderDialog {
             ui.horizontal(|ui| {
                 if ui.button("Create").clicked() || enter {
                     // On a validation error the dialog stays open (App only closes on an action).
-                    match folder_key(&self.prefix, &self.name) {
+                    match folder_key(&self.prefix, &self.name, self.free_names) {
                         Ok(key) => action = Some(NewFolderAction::Create(key)),
                         Err(e) => self.error = Some(e),
                     }
@@ -551,6 +947,7 @@ impl NewFolderDialog {
 pub struct RenameDialog {
     pub bucket: String,
     pub source: String,
+    free_names: bool,
     name: String,
     error: Option<String>,
     focused: bool,
@@ -562,8 +959,8 @@ pub enum RenameAction {
 }
 
 impl RenameDialog {
-    pub fn new(bucket: String, source: String, name: String) -> Self {
-        Self { bucket, source, name, error: None, focused: false }
+    pub fn new(bucket: String, source: String, name: String, free_names: bool) -> Self {
+        Self { bucket, source, free_names, name, error: None, focused: false }
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<RenameAction> {
@@ -583,7 +980,7 @@ impl RenameDialog {
             ui.horizontal(|ui| {
                 if ui.button("Rename").clicked() || enter {
                     // On a validation error the dialog stays open (App only closes on an action).
-                    match renamed_key(&self.source, &self.name) {
+                    match renamed_key(&self.source, &self.name, self.free_names) {
                         Ok(key) if key == self.source => self.error = Some("Enter a different name.".into()),
                         Ok(_) => action = Some(RenameAction::Rename(self.name.trim().to_owned())),
                         Err(e) => self.error = Some(e),
@@ -782,5 +1179,66 @@ impl WebUrlsDialog {
             });
         });
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sftp_form(login: LoginKind, original: Option<Account>) -> EditAccount {
+        let mut edit = EditAccount::new(original, true, Vec::new());
+        edit.kind = AccountKind::Sftp;
+        edit.name = "srv".into();
+        edit.sftp.login = login;
+        edit.sftp.host = " host ".into();
+        edit.sftp.user = "me".into();
+        edit.sftp.key_file = "~/.ssh/id".into();
+        edit
+    }
+
+    #[test]
+    fn sftp_accounts_from_the_form() {
+        let mut edit = sftp_form(LoginKind::Password, None);
+        assert!(edit.outcome().is_err(), "a password is required");
+        edit.sftp.secret = Zeroizing::new("pw".into());
+        let saved = edit.outcome().unwrap();
+        assert!(matches!(saved.secret, Some(Secret::Password(_))));
+        assert_eq!(saved.account.kind, AccountKind::Sftp);
+        let SftpLogin::Password { host, port, .. } = &saved.account.sftp.as_ref().unwrap().login else {
+            panic!("password login expected");
+        };
+        assert_eq!((host.as_str(), *port), ("host", 22));
+
+        // A key without passphrase stores nothing and needs no master password.
+        let mut edit = sftp_form(LoginKind::Key, None);
+        edit.use_master = true;
+        let saved = edit.outcome().unwrap();
+        assert!(matches!(saved.secret, Some(Secret::None)) && saved.master_password.is_none());
+    }
+
+    #[test]
+    fn a_stored_secret_is_kept_only_for_the_same_kind_of_login() {
+        let mut stored = sftp_form(LoginKind::Password, None).account();
+        stored.secret = SecretRef::Keyring;
+        let same = sftp_form(LoginKind::Password, Some(stored.clone()));
+        let kept = same.outcome().unwrap();
+        assert!(kept.secret.is_none() && kept.account.secret == SecretRef::Keyring && kept.account.id == stored.id);
+        let key = sftp_form(LoginKind::Key, Some(stored.clone()));
+        assert!(matches!(key.outcome().unwrap().secret, Some(Secret::None)));
+        let mut s3 = EditAccount::new(Some(stored), true, Vec::new());
+        s3.kind = AccountKind::AmazonS3;
+        assert!(s3.outcome().is_err(), "S3 keys are required");
+    }
+
+    #[test]
+    fn imported_accounts_get_free_names() {
+        let mut config = Config::default();
+        config.accounts.push(Account::new("web", AccountKind::AmazonS3));
+        assert!(!imported(&config, "web"));
+        let account = import_account(&config, "web");
+        assert_eq!((account.name.as_str(), &account.secret), ("web (2)", &SecretRef::None));
+        config.accounts.push(account);
+        assert!(imported(&config, "web") && config.validate().is_empty());
     }
 }

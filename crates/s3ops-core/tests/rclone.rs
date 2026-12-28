@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use s3ops_core::config::{Account, AccountKind, SecretRef, Settings};
 use s3ops_core::CoreError;
 use s3ops_core::events::{Command, Event};
-use s3ops_core::s3::{Matcher, Page, PropValue, S3Session, SearchChunk, UrlStatus};
+use s3ops_core::s3::{PropValue, S3Session, UrlStatus};
 use s3ops_core::secrets::{Credentials, seal};
 use s3ops_core::service::CoreHandle;
+use s3ops_core::sftp::SshPaths;
+use s3ops_core::storage::{Matcher, Page, SearchChunk};
 use s3ops_core::transfer::{ConflictChoice, TaskAction, TaskId, TaskState};
 
 const ACCESS_KEY: &str = "s3ops";
@@ -201,7 +203,7 @@ fn cancelled_request_emits_nothing() {
     }) else {
         return;
     };
-    let core = CoreHandle::start(Arc::new(|| {}), &server.journal()).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &server.journal(), SshPaths::default()).unwrap();
     let list = |req_id| Command::ListPage {
         req_id,
         bucket: "big".into(),
@@ -220,7 +222,7 @@ fn cancelled_request_emits_nothing() {
     // Master-password account: avoids the OS keyring and exercises the unlock flow.
     let mut acc = account(server.port);
     let creds = Credentials::new(ACCESS_KEY, SECRET_KEY);
-    acc.secret = SecretRef::Master(seal("pw", &creds).unwrap());
+    acc.secret = SecretRef::Master(seal("pw", &creds.clone().into()).unwrap());
     let account_id = acc.id;
     core.send(Command::SetAccount {
         account: acc,
@@ -265,12 +267,12 @@ fn cancelled_request_emits_nothing() {
     // Stored keys of the unlocked account serve TestConnection without re-entering them.
     let mut tested = account(server.port);
     tested.id = account_id;
-    tested.secret = SecretRef::Master(seal("other", &creds).unwrap());
+    tested.secret = SecretRef::Master(seal("other", &creds.clone().into()).unwrap());
     core.send(Command::TestConnection {
         req_id: 4,
         account: tested,
         settings: Settings::default(),
-        credentials: Some(creds),
+        secret: Some(creds.into()),
     });
     match next_event(&core) {
         Event::ConnectionTested { req_id: 4, result } => assert_eq!(result, Ok(1)),
@@ -391,14 +393,14 @@ fn core_for(server: &Server, settings: Settings) -> CoreHandle {
 
 fn locked_account(server: &Server) -> Account {
     let mut acc = account(server.port);
-    acc.secret = SecretRef::Master(seal("pw", &Credentials::new(ACCESS_KEY, SECRET_KEY)).unwrap());
+    acc.secret = SecretRef::Master(seal("pw", &Credentials::new(ACCESS_KEY, SECRET_KEY).into()).unwrap());
     acc
 }
 
 /// Starts a core on the server's journal and unlocks `acc`; task events restored from the
 /// journal on the way go to `tasks`.
 fn core_with(server: &Server, settings: Settings, acc: &Account, tasks: &mut Tasks) -> CoreHandle {
-    let core = CoreHandle::start(Arc::new(|| {}), &server.journal()).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &server.journal(), SshPaths::default()).unwrap();
     let account_id = acc.id;
     core.send(Command::SetAccount {
         account: acc.clone(),

@@ -2,8 +2,7 @@
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use super::ObjectInfo;
-use super::session::{S3Session, object_info};
+use super::{ObjectInfo, Storage};
 use crate::Result;
 
 /// Case-insensitive key matcher. Patterns without `/` match the file name; patterns with `/`
@@ -65,18 +64,18 @@ pub struct SearchChunk {
     pub limit_reached: bool,
 }
 
-impl S3Session {
-    /// Lists every key under `prefix` (no delimiter) and reports matches per listing call.
-    pub async fn search(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        matcher: &Matcher,
-        max_results: usize,
-        mut on_chunk: impl FnMut(SearchChunk),
-    ) -> Result<()> {
-        let (mut scanned, mut found) = (0u64, 0usize);
-        self.list_flat(bucket, prefix, |objects, last| {
+/// Lists every key under `prefix` and reports matches per listing call.
+pub(crate) async fn search(
+    storage: &dyn Storage,
+    bucket: &str,
+    prefix: &str,
+    matcher: &Matcher,
+    max_results: usize,
+    mut on_chunk: impl FnMut(SearchChunk) + Send,
+) -> Result<()> {
+    let (mut scanned, mut found) = (0u64, 0usize);
+    storage
+        .list_flat(bucket, prefix, &mut |objects, last| {
             scanned += objects.len() as u64;
             let mut matches = Vec::new();
             for object in objects {
@@ -84,11 +83,8 @@ impl S3Session {
                     break;
                 }
                 // Folder markers are not files.
-                let Some(key) = object.key().filter(|k| !k.ends_with('/')) else {
-                    continue;
-                };
-                if matcher.matches(prefix, key) {
-                    matches.push(object_info(object));
+                if !object.key.ends_with('/') && matcher.matches(prefix, &object.key) {
+                    matches.push(object.clone());
                     found += 1;
                 }
             }
@@ -103,7 +99,6 @@ impl S3Session {
             !done
         })
         .await
-    }
 }
 
 #[cfg(test)]

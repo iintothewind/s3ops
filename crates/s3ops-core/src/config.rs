@@ -19,6 +19,63 @@ pub const AWS_ENDPOINT: &str = "s3.amazonaws.com";
 pub enum AccountKind {
     AmazonS3,
     S3Compatible,
+    /// Files of a server over SSH.
+    Sftp,
+}
+
+/// What a kind of storage offers beyond browsing, uploads, downloads, moves and deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Copies within the storage (Copy & Paste).
+    pub server_copy: bool,
+    pub web_urls: bool,
+    pub bucket_props: bool,
+    /// Folders are renamed and moved as a whole instead of object by object.
+    pub native_rename: bool,
+    /// Names may hold any character but `/`; otherwise they are kept readable in URLs.
+    pub free_names: bool,
+}
+
+impl AccountKind {
+    pub fn capabilities(self) -> Capabilities {
+        let s3 = self != Self::Sftp;
+        Capabilities {
+            server_copy: s3,
+            web_urls: s3,
+            bucket_props: s3,
+            native_rename: !s3,
+            free_names: !s3,
+        }
+    }
+}
+
+/// Where and how to log in to an SFTP server. Passwords and passphrases are in [`SecretRef`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpConfig {
+    #[serde(flatten)]
+    pub login: SftpLogin,
+    /// Folder opened first: absolute or relative to the home folder; empty = home folder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub start_dir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "auth", rename_all = "snake_case")]
+pub enum SftpLogin {
+    Password {
+        host: String,
+        port: u16,
+        user: String,
+    },
+    /// Private key file, `~/` allowed; only its path is stored.
+    Key {
+        host: String,
+        port: u16,
+        user: String,
+        key_file: String,
+    },
+    /// Host alias of `~/.ssh/config`, resolved anew for every connection.
+    SshConfig { host_alias: String },
 }
 
 /// Where an account's keys live (ACC-6). Plaintext keys are never part of the config.
@@ -29,6 +86,8 @@ pub enum SecretRef {
     Keyring,
     /// Encrypted with a master password; ciphertext stored in the config.
     Master(MasterSealed),
+    /// Nothing to store: the SSH agent or an unencrypted key file logs in.
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,14 +95,22 @@ pub struct Account {
     pub id: Uuid,
     pub name: String,
     pub kind: AccountKind,
+    /// S3 only, like `region`, `use_tls`, `path_style` and `accelerate`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
+    #[serde(default)]
     pub use_tls: bool,
+    #[serde(default)]
     pub path_style: bool,
     /// Transfer Acceleration; `None` follows `upload.use_acceleration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accelerate: Option<bool>,
     pub secret: SecretRef,
+    /// Set exactly for [`AccountKind::Sftp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp: Option<SftpConfig>,
     /// Saved folders of this account, in menu order (FIL-8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bookmarks: Vec<Bookmark>,
@@ -80,7 +147,7 @@ pub fn default_bookmark_name(bucket: &str, prefix: &str) -> String {
         .rsplit('/')
         .next()
         .filter(|name| !name.is_empty())
-        .unwrap_or(bucket)
+        .unwrap_or(if bucket.is_empty() { "/" } else { bucket })
         .to_owned()
 }
 
@@ -97,7 +164,19 @@ impl Account {
             path_style: kind == AccountKind::S3Compatible,
             accelerate: None,
             secret: SecretRef::Keyring,
+            sftp: None,
             bookmarks: Vec::new(),
+        }
+    }
+
+    pub fn new_sftp(name: impl Into<String>, sftp: SftpConfig) -> Self {
+        Self {
+            endpoint: String::new(),
+            region: String::new(),
+            use_tls: false,
+            secret: SecretRef::None,
+            sftp: Some(sftp),
+            ..Self::new(name, AccountKind::Sftp)
         }
     }
 
@@ -151,7 +230,7 @@ pub struct DownloadSettings {
     pub ranges_per_file: u32,
     pub multithread_threshold_mib: u32,
     pub chunk_size_mib: u32,
-    /// `None` = the OS Downloads directory.
+    /// `None` = the home directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_dir: Option<PathBuf>,
 }
@@ -169,11 +248,11 @@ impl Default for DownloadSettings {
 }
 
 impl DownloadSettings {
-    /// Configured directory, else the OS Downloads directory.
+    /// Folder the download dialog opens in: the configured one, else the home directory.
     pub fn effective_dir(&self) -> Option<PathBuf> {
         self.default_dir
             .clone()
-            .or_else(|| directories::UserDirs::new().and_then(|d| d.download_dir().map(Path::to_path_buf)))
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
     }
 }
 
@@ -372,11 +451,40 @@ impl Config {
             } else if seen.contains(&name) {
                 issue("name", "must be unique");
             }
-            if a.endpoint.trim().is_empty() {
-                issue("endpoint", "must not be empty");
-            }
-            if a.region.trim().is_empty() {
-                issue("region", "must not be empty");
+            let mut required = |field: &str, value: &str| {
+                if value.trim().is_empty() {
+                    issue(field, "must not be empty");
+                }
+            };
+            match (a.kind, &a.sftp) {
+                (AccountKind::AmazonS3 | AccountKind::S3Compatible, _) => {
+                    required("endpoint", &a.endpoint);
+                    required("region", &a.region);
+                }
+                (AccountKind::Sftp, None) => issue("sftp", "is missing"),
+                (AccountKind::Sftp, Some(sftp)) => match &sftp.login {
+                    SftpLogin::Password { host, port, user } => {
+                        required("host", host);
+                        required("user", user);
+                        if *port == 0 {
+                            issue("port", "must be 1–65535");
+                        }
+                    }
+                    SftpLogin::Key {
+                        host,
+                        port,
+                        user,
+                        key_file,
+                    } => {
+                        required("host", host);
+                        required("user", user);
+                        required("key_file", key_file);
+                        if *port == 0 {
+                            issue("port", "must be 1–65535");
+                        }
+                    }
+                    SftpLogin::SshConfig { host_alias } => required("host_alias", host_alias),
+                },
             }
             seen.push(name);
         }
@@ -502,6 +610,16 @@ mod tests {
                 assert_eq!(issue_fields(&s), vec![key.to_owned()], "{key}={bad} should be rejected");
             }
         }
+    }
+
+    #[test]
+    fn downloads_go_to_the_home_directory_by_default() {
+        let mut d = DownloadSettings::default();
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        assert_eq!(d.effective_dir(), home);
+        let chosen = std::env::temp_dir();
+        d.default_dir = Some(chosen.clone());
+        assert_eq!(d.effective_dir(), Some(chosen));
     }
 
     #[test]

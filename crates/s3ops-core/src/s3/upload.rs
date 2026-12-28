@@ -15,52 +15,43 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::body::{ProgressBody, RateLimiter};
-use super::conflict::Conflicts;
-use super::plan::{MIB, part_size, parts};
-use super::retry::{retry_sdk, status, with_retry};
-use super::{ConflictChoice, Failure, TaskInfo};
+use super::S3Session;
+use super::retry::{retry_sdk, sdk_failure, status, with_retry};
 use crate::config::{NetworkSettings, Settings};
-use crate::s3::S3Session;
+use crate::transfer::{ConflictChoice, Failure, MIB, ProgressBody, RateLimiter, UploadJob, part_size, parts};
 
-/// Shared per-task state handed to the worker.
 pub(super) struct Upload {
     pub session: Arc<S3Session>,
-    pub task: TaskInfo,
-    pub progress: Arc<AtomicU64>,
-    pub limiter: Option<Arc<RateLimiter>>,
-    pub cancel: CancellationToken,
-    pub warn: Arc<dyn Fn(String) + Send + Sync>,
-    pub conflicts: Conflicts,
+    pub job: UploadJob,
 }
 
 impl Upload {
     pub async fn run(mut self) -> Result<(), Failure> {
         let (client, warning) = self
             .session
-            .upload_client(&self.task.bucket)
+            .upload_client(&self.job.task.bucket)
             .await
             .map_err(Failure::error)?;
         if let Some(w) = warning {
-            (self.warn)(w);
+            (self.job.warn)(w);
         }
         let settings = self.session.settings().clone();
         self.resolve_conflict(&client, &settings.network).await?;
-        let content_type = mime_guess::from_path(&self.task.local_path)
+        let content_type = mime_guess::from_path(&self.job.task.local_path)
             .first_or_octet_stream()
             .to_string();
         let threshold = u64::from(settings.upload.multipart_threshold_mib) * MIB;
-        if self.task.size < threshold {
-            let data = read_range(self.task.local_path.clone(), 0, self.task.size).await?;
+        if self.job.task.size < threshold {
+            let data = read_range(self.job.task.local_path.clone(), 0, self.job.task.size).await?;
             let crc = crc32(&data);
-            let tracker = Attempts::new(self.progress.clone(), self.limiter.clone());
+            let tracker = Attempts::new(self.job.progress.clone(), self.job.limiter.clone());
             let put = with_retry(
                 &settings.network,
                 || {
                     client
                         .put_object()
-                        .bucket(&self.task.bucket)
-                        .key(&self.task.key)
+                        .bucket(&self.job.task.bucket)
+                        .key(&self.job.task.key)
                         .content_type(&content_type)
                         .content_length(data.len() as i64)
                         .checksum_crc32(&crc)
@@ -71,11 +62,11 @@ impl Upload {
                 },
                 |note| {
                     tracker.rollback();
-                    (self.warn)(format!("PutObject failed: {note}"));
+                    (self.job.warn)(format!("PutObject failed: {note}"));
                 },
             );
             tokio::select! {
-                () = self.cancel.cancelled() => Err(Failure::Cancelled),
+                () = self.job.cancel.cancelled() => Err(Failure::Cancelled),
                 r = put => r.map(drop),
             }
         } else {
@@ -86,23 +77,27 @@ impl Upload {
     /// TRF-9: an existing key is overwritten, skipped or the upload renamed, as answered. When
     /// the key cannot be checked (e.g. no s3:GetObject permission) the upload goes ahead.
     async fn resolve_conflict(&mut self, client: &Client, net: &NetworkSettings) -> Result<(), Failure> {
-        let bucket = self.task.bucket.clone();
+        let bucket = self.job.task.bucket.clone();
         let exists = |key: String| key_exists(client.clone(), net.clone(), bucket.clone(), key);
-        match exists(self.task.key.clone()).await {
+        match exists(self.job.task.key.clone()).await {
             Ok(false) => Ok(()),
             Ok(true) => {
-                let name = format!("{bucket}/{}", self.task.key);
-                match self.conflicts.ask(name.clone()).await? {
+                let name = format!("{bucket}/{}", self.job.task.key);
+                match self.job.conflicts.ask(name.clone()).await? {
                     ConflictChoice::Overwrite => Ok(()),
                     ConflictChoice::Skip => Err(Failure::Skipped(format!("{name} already exists"))),
                     ConflictChoice::Rename => {
-                        self.task.key = self.conflicts.rename_key(&bucket, &self.task.key, exists).await?;
+                        self.job.task.key = self
+                            .job
+                            .conflicts
+                            .rename_key(&bucket, &self.job.task.key, exists)
+                            .await?;
                         Ok(())
                     }
                 }
             }
             Err(e) => {
-                (self.warn)(format!("cannot check for an existing object ({e}); uploading anyway"));
+                (self.job.warn)(format!("cannot check for an existing object ({e}); uploading anyway"));
                 Ok(())
             }
         }
@@ -110,7 +105,7 @@ impl Upload {
 
     async fn multipart(&self, client: &Client, settings: &Settings, content_type: &str) -> Result<(), Failure> {
         let net = &settings.network;
-        let (bucket, key) = (&self.task.bucket, &self.task.key);
+        let (bucket, key) = (&self.job.task.bucket, &self.job.task.key);
         let created = with_retry(
             net,
             || {
@@ -122,7 +117,7 @@ impl Upload {
                     .checksum_algorithm(ChecksumAlgorithm::Crc32)
                     .send()
             },
-            |note| (self.warn)(format!("CreateMultipartUpload failed: {note}")),
+            |note| (self.job.warn)(format!("CreateMultipartUpload failed: {note}")),
         )
         .await?;
         let upload_id = created
@@ -131,7 +126,7 @@ impl Upload {
             .to_owned();
 
         let result = tokio::select! {
-            () = self.cancel.cancelled() => Err(Failure::Cancelled),
+            () = self.job.cancel.cancelled() => Err(Failure::Cancelled),
             r = self.upload_parts(client, settings, &upload_id) => r,
         };
         MultipartUpload {
@@ -141,7 +136,7 @@ impl Upload {
             key,
             upload_id: &upload_id,
         }
-        .finish(result, &self.cancel, &*self.warn)
+        .finish(result, &self.job.cancel, &*self.job.warn)
         .await
     }
 
@@ -151,8 +146,8 @@ impl Upload {
         settings: &Settings,
         upload_id: &str,
     ) -> Result<Vec<CompletedPart>, Failure> {
-        let size = part_size(self.task.size, settings.upload.part_size_mib);
-        let ranges = parts(self.task.size, size);
+        let size = part_size(self.job.task.size, settings.upload.part_size_mib);
+        let ranges = parts(self.job.task.size, size);
         let count = ranges.len();
         let permits = Arc::new(Semaphore::new(settings.upload.parts_per_file as usize));
         let mut jobs = JoinSet::new();
@@ -160,18 +155,18 @@ impl Upload {
             let number = index as i32 + 1;
             let part = Part {
                 client: client.clone(),
-                bucket: self.task.bucket.clone(),
-                key: self.task.key.clone(),
+                bucket: self.job.task.bucket.clone(),
+                key: self.job.task.key.clone(),
                 upload_id: upload_id.to_owned(),
-                path: self.task.local_path.clone(),
+                path: self.job.task.local_path.clone(),
                 number,
                 count,
                 offset,
                 len,
-                progress: self.progress.clone(),
-                limiter: self.limiter.clone(),
+                progress: self.job.progress.clone(),
+                limiter: self.job.limiter.clone(),
                 settings: settings.clone(),
-                warn: self.warn.clone(),
+                warn: self.job.warn.clone(),
             };
             let permits = permits.clone();
             jobs.spawn(async move {
@@ -231,7 +226,7 @@ impl Attempts {
 /// Server-side multipart state of one (re)started upload, shared with the copy/move worker.
 pub(super) struct MultipartUpload<'a> {
     pub client: &'a Client,
-    pub net: &'a crate::config::NetworkSettings,
+    pub net: &'a NetworkSettings,
     pub bucket: &'a str,
     pub key: &'a str,
     pub upload_id: &'a str,
@@ -352,7 +347,7 @@ async fn key_exists(client: Client, net: NetworkSettings, bucket: String, key: S
     match retry_sdk(&net, || client.head_object().bucket(&bucket).key(&key).send(), |_| {}).await {
         Ok(_) => Ok(true),
         Err(e) if status(e.as_ref()) == Some(404) => Ok(false),
-        Err(e) => Err(Failure::sdk(*e)),
+        Err(e) => Err(sdk_failure(*e)),
     }
 }
 

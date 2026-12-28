@@ -13,8 +13,10 @@ use uuid::Uuid;
 
 use crate::config::{Account, SecretRef, Settings};
 use crate::events::{Command, Event, ReqId};
-use crate::s3::{Matcher, S3Session, renamed_key};
-use crate::secrets::{Credentials, load_credentials};
+use crate::s3::S3Session;
+use crate::secrets::{Secret, load_secret};
+use crate::sftp::{SshPaths, trust};
+use crate::storage::{Matcher, Storage, connect, renamed_key, search};
 use crate::transfer::{
     CopyEntry, DownloadEntry, Journal, LogLevel, Manager, ManagerHandle, Msg, Restored, copy_blocker, copy_target,
     download_target, upload_entries,
@@ -35,7 +37,8 @@ pub struct CoreHandle {
 impl CoreHandle {
     /// `journal_file` is the download journal (`transfers.db`, TRF-6). When it cannot be
     /// opened, downloads still work but do not survive a restart; an error is logged.
-    pub fn start(repaint: Repaint, journal_file: &Path) -> std::io::Result<Self> {
+    /// `ssh` is only used by SFTP accounts.
+    pub fn start(repaint: Repaint, journal_file: &Path, ssh: SshPaths) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("s3ops-core")
@@ -80,6 +83,7 @@ impl CoreHandle {
             session: None,
             pending: None,
             unlocked: HashMap::new(),
+            ssh,
             cancels: Arc::default(),
         };
         runtime.spawn(dispatcher.run(rx));
@@ -156,76 +160,60 @@ fn failure(event: &Event) -> Option<String> {
     Some(format!("{what} failed: {error}"))
 }
 
-/// Rename is a server-side Move of every object involved (one for a file, all below the prefix
-/// for a folder); each copy task deletes its own source. Refused when the destination name is
-/// unchanged or taken, or the source holds no objects. A failure after some folders' pages were
-/// queued leaves those moves running (as with Copy & Paste).
+/// Renames `key` to the single-segment name `name`; moves that make up the rename are queued.
 async fn rename_item(
-    session: Arc<S3Session>,
+    session: Arc<dyn Storage>,
     transfers: ManagerHandle,
     bucket: &str,
     key: &str,
     name: &str,
 ) -> std::result::Result<(), String> {
-    let new_key = renamed_key(key, name)?;
+    let free_names = session.account().kind.capabilities().free_names;
+    let new_key = renamed_key(key, name, free_names)?;
     if new_key == key {
         return Err("Enter a different name.".into());
     }
-    let folder = key.ends_with('/');
-    // Refuse to clobber: an exact object for files (see `first_object`), anything below for folders.
-    if let Some((k, _)) = session.first_object(bucket, &new_key).await.map_err(|e| e.to_string())?
-        && (folder || k == new_key)
-    {
-        return Err(format!("{bucket}/{new_key} already exists."));
-    }
-    if folder {
-        let mut moved = 0usize;
-        session
-            .list_flat(bucket, key, |objects, _| {
-                let entries: Vec<CopyEntry> = objects
-                    .iter()
-                    .filter_map(|o| {
-                        o.key().map(|k| CopyEntry {
-                            dest_key: format!("{new_key}{}", k.strip_prefix(key).unwrap_or(k)),
-                            key: k.to_owned(),
-                            size: o.size().unwrap_or(0).max(0) as u64,
-                        })
-                    })
-                    .collect();
-                moved += entries.len();
-                if !entries.is_empty() {
-                    transfers.send(Msg::EnqueueCopies { session: session.clone(), bucket: bucket.to_owned(), entries, as_move: true });
-                }
-                true
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        if moved == 0 {
-            return Err(format!("Nothing to rename: {bucket}/{key} has no objects."));
+    let mut queue = |entries: Vec<CopyEntry>| {
+        if !entries.is_empty() {
+            transfers.send(Msg::EnqueueCopies {
+                session: session.clone(),
+                bucket: bucket.to_owned(),
+                entries,
+                as_move: true,
+            });
         }
-    } else {
-        let size = match session.first_object(bucket, key).await.map_err(|e| e.to_string())? {
-            Some((k, s)) if k == key => s,
-            _ => return Err(format!("{bucket}/{key} no longer exists.")),
-        };
-        transfers.send(Msg::EnqueueCopies {
-            session,
-            bucket: bucket.to_owned(),
-            entries: vec![CopyEntry { key: key.to_owned(), dest_key: new_key, size }],
-            as_move: true,
-        });
+    };
+    session
+        .rename(bucket, key, &new_key, &mut queue)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Text of `e`; an unknown host key is also put to the user.
+fn ask_about_host_key(emitter: &Emitter, e: CoreError, test: bool) -> String {
+    let text = e.to_string();
+    if let CoreError::UnknownHostKey(key) = e {
+        emitter.emit(Event::UnknownHostKey { key: *key, test });
     }
-    Ok(())
+    text
+}
+
+/// The S3-only side of `session`, or why the request cannot be answered.
+fn s3_only(session: &dyn Storage) -> std::result::Result<&S3Session, String> {
+    session
+        .s3()
+        .ok_or_else(|| "not available for this account type".to_owned())
 }
 
 struct Dispatcher {
     emitter: Emitter,
     transfers: ManagerHandle,
-    session: Option<Arc<S3Session>>,
+    session: Option<Arc<dyn Storage>>,
     /// Master-password account waiting for `Unlock`.
     pending: Option<(Account, Settings)>,
-    /// Keys decrypted this session, keyed by account; valid while the ciphertext is unchanged.
-    unlocked: HashMap<Uuid, (SecretRef, Credentials)>,
+    /// Secrets decrypted this session, keyed by account; valid while the ciphertext is unchanged.
+    unlocked: HashMap<Uuid, (SecretRef, Secret)>,
+    ssh: SshPaths,
     cancels: Arc<Mutex<HashMap<ReqId, CancellationToken>>>,
 }
 
@@ -245,13 +233,13 @@ impl Dispatcher {
                 };
                 let loaded = {
                     let account = account.clone();
-                    blocking(move || load_credentials(&account, Some(password.expose()))).await
+                    blocking(move || load_secret(&account, Some(password.expose()))).await
                 };
                 match loaded {
-                    Ok(creds) => {
+                    Ok(secret) => {
                         self.unlocked
-                            .insert(account.id, (account.secret.clone(), creds.clone()));
-                        self.activate(account, settings, creds);
+                            .insert(account.id, (account.secret.clone(), secret.clone()));
+                        self.activate(account, settings, secret);
                     }
                     Err(CoreError::WrongPassword) => {
                         self.pending = Some((account, settings));
@@ -270,7 +258,7 @@ impl Dispatcher {
                 let Some(session) = self.session.clone() else { return };
                 let emitter = self.emitter.clone();
                 tokio::spawn(async move {
-                    let result = session.list_buckets().await.map_err(|e| e.to_string());
+                    let result = session.list_buckets().await.map_err(|e| ask_about_host_key(&emitter, e, false));
                     emitter.emit(Event::Buckets {
                         account_id: session.account().id,
                         result,
@@ -314,7 +302,7 @@ impl Dispatcher {
                             result: Ok(chunk),
                         })
                     };
-                    if let Err(e) = s.search(&bucket, &prefix, &matcher, max_results, chunks).await {
+                    if let Err(e) = search(&*s, &bucket, &prefix, &matcher, max_results, chunks).await {
                         emitter.emit(Event::Search {
                             req_id,
                             result: Err(e.to_string()),
@@ -326,7 +314,10 @@ impl Dispatcher {
                 req_id,
                 |e| Event::BucketProps { req_id, result: Err(e) },
                 move |s, emitter| async move {
-                    let result = s.bucket_props(&bucket).await.map_err(|e| e.to_string());
+                    let result = match s3_only(&*s) {
+                        Ok(s3) => s3.bucket_props(&bucket).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
                     emitter.emit(Event::BucketProps { req_id, result });
                 },
             ),
@@ -342,7 +333,10 @@ impl Dispatcher {
                 req_id,
                 |e| Event::WebUrls { req_id, result: Err(e) },
                 move |s, emitter| async move {
-                    let result = s.web_urls(&bucket, keys).await.map_err(|e| e.to_string());
+                    let result = match s3_only(&*s) {
+                        Ok(s3) => s3.web_urls(&bucket, keys).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
                     emitter.emit(Event::WebUrls { req_id, result });
                 },
             ),
@@ -355,7 +349,10 @@ impl Dispatcher {
                 req_id,
                 |e| Event::Presigned { req_id, result: Err(e) },
                 move |s, emitter| async move {
-                    let result = s.presign_get(&bucket, &key, expires_s).await.map_err(|e| e.to_string());
+                    let result = match s3_only(&*s) {
+                        Ok(s3) => s3.presign_get(&bucket, &key, expires_s).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
                     emitter.emit(Event::Presigned { req_id, result });
                 },
             ),
@@ -429,10 +426,10 @@ impl Dispatcher {
                     for prefix in prefixes {
                         let mut found = 0;
                         let listed = session
-                            .list_flat(&bucket, &prefix, |objects, _| {
+                            .list_flat(&bucket, &prefix, &mut |objects, _| {
                                 let entries: Vec<DownloadEntry> = objects
                                     .iter()
-                                    .filter_map(|o| entry(o.key()?, o.size().unwrap_or(0).max(0) as u64))
+                                    .filter_map(|o| entry(&o.key, o.size))
                                     .collect();
                                 found += entries.len();
                                 send(entries);
@@ -475,6 +472,14 @@ impl Dispatcher {
                     });
                     return;
                 }
+                let can = session.account().kind.capabilities();
+                if !as_move && !can.server_copy {
+                    self.emitter.emit(Event::Log {
+                        level: LogLevel::Warn,
+                        message: "Paste refused: this account type can only move (Cut), not copy".into(),
+                    });
+                    return;
+                }
                 let (transfers, emitter) = (self.transfers.clone(), self.emitter.clone());
                 tokio::spawn(async move {
                     let entry = |key: &str, size: u64| CopyEntry {
@@ -493,16 +498,17 @@ impl Dispatcher {
                         }
                     };
                     send(files.iter().map(|(key, size)| entry(key, *size)).collect());
+                    if can.native_rename {
+                        return send(prefixes.iter().map(|prefix| entry(prefix, 0)).collect());
+                    }
                     // Folders are expanded one listing page at a time so a huge folder starts
                     // copying before it is fully listed (as with downloads).
                     for prefix in prefixes {
                         let mut found = 0;
                         let listed = session
-                            .list_flat(&bucket, &prefix, |objects, _| {
-                                let entries: Vec<CopyEntry> = objects
-                                    .iter()
-                                    .filter_map(|o| o.key().map(|k| entry(k, o.size().unwrap_or(0).max(0) as u64)))
-                                    .collect();
+                            .list_flat(&bucket, &prefix, &mut |objects, _| {
+                                let entries: Vec<CopyEntry> =
+                                    objects.iter().map(|o| entry(&o.key, o.size)).collect();
                                 found += entries.len();
                                 send(entries);
                                 true
@@ -574,7 +580,7 @@ impl Dispatcher {
                 }
                 // Running transfers keep the session (and settings) they started with.
                 if let Some(session) = &self.session {
-                    let session = Arc::new(session.with_settings(settings));
+                    let session = session.with_settings(settings);
                     self.transfers.send(Msg::Session(Some(session.clone())));
                     self.session = Some(session);
                 }
@@ -586,32 +592,43 @@ impl Dispatcher {
                     token.cancel();
                 }
             }
+            Command::TrustHostKey(key) => {
+                let ssh = self.ssh.clone();
+                let (host, fingerprint) = (key.host.clone(), key.fingerprint.clone());
+                let (level, message) = match blocking(move || trust(&ssh, &key)).await {
+                    Ok(()) => (LogLevel::Info, format!("Host key of {host} accepted: {fingerprint}")),
+                    Err(e) => (LogLevel::Error, format!("Cannot store the host key of {host}: {e}")),
+                };
+                self.emitter.emit(Event::Log { level, message });
+            }
             Command::TestConnection {
                 req_id,
                 account,
                 settings,
-                credentials,
+                secret,
             } => {
                 let emitter = self.emitter.clone();
+                let ssh = self.ssh.clone();
                 let cached = self
                     .unlocked
                     .get(&account.id)
-                    .filter(|(secret, _)| *secret == account.secret)
-                    .map(|(_, creds)| creds.clone());
+                    .filter(|(stored, _)| *stored == account.secret)
+                    .map(|(_, secret)| secret.clone());
                 tokio::spawn(async move {
-                    let creds = match credentials.or(cached) {
-                        Some(creds) => Ok(creds),
+                    let secret = match secret.or(cached) {
+                        Some(secret) => Ok(secret),
                         None => {
                             let account = account.clone();
-                            blocking(move || load_credentials(&account, None)).await
+                            blocking(move || load_secret(&account, None)).await
                         }
                     };
-                    let result = match creds {
-                        Ok(creds) => S3Session::new(account, settings, creds)
+                    let session = secret.and_then(|secret| connect(account, settings, secret, &ssh));
+                    let result = match session {
+                        Ok(session) => session
                             .list_buckets()
                             .await
                             .map(|b| b.len())
-                            .map_err(|e| e.to_string()),
+                            .map_err(|e| ask_about_host_key(&emitter, e, true)),
                         Err(CoreError::NeedPassword) => Err("unlock the account or enter its keys first".into()),
                         Err(e) => Err(e.to_string()),
                     };
@@ -626,9 +643,9 @@ impl Dispatcher {
         self.session = None;
         self.transfers.send(Msg::Session(None));
         let account_id = account.id;
-        if let Some((_, creds)) = self.unlocked.get(&account_id).filter(|(s, _)| *s == account.secret) {
-            let creds = creds.clone();
-            self.activate(account, settings, creds);
+        if let Some((_, secret)) = self.unlocked.get(&account_id).filter(|(s, _)| *s == account.secret) {
+            let secret = secret.clone();
+            self.activate(account, settings, secret);
             return;
         }
         if matches!(account.secret, SecretRef::Master(_)) {
@@ -641,10 +658,10 @@ impl Dispatcher {
         }
         let loaded = {
             let account = account.clone();
-            blocking(move || load_credentials(&account, None)).await
+            blocking(move || load_secret(&account, None)).await
         };
         match loaded {
-            Ok(creds) => self.activate(account, settings, creds),
+            Ok(secret) => self.activate(account, settings, secret),
             Err(e) => self.emitter.emit(Event::AccountError {
                 account_id,
                 message: e.to_string(),
@@ -652,9 +669,17 @@ impl Dispatcher {
         }
     }
 
-    fn activate(&mut self, account: Account, settings: Settings, creds: Credentials) {
+    fn activate(&mut self, account: Account, settings: Settings, secret: Secret) {
         let account_id = account.id;
-        let session = Arc::new(S3Session::new(account, settings, creds));
+        let session = match connect(account, settings, secret, &self.ssh) {
+            Ok(session) => session,
+            Err(e) => {
+                return self.emitter.emit(Event::AccountError {
+                    account_id,
+                    message: e.to_string(),
+                });
+            }
+        };
         self.transfers.send(Msg::Session(Some(session.clone())));
         self.session = Some(session);
         self.emitter.emit(Event::AccountReady { account_id });
@@ -664,7 +689,7 @@ impl Dispatcher {
     /// error event.
     fn request<F, Fut>(&self, req_id: ReqId, missing: impl FnOnce(String) -> Event, run: F)
     where
-        F: FnOnce(Arc<S3Session>, Emitter) -> Fut,
+        F: FnOnce(Arc<dyn Storage>, Emitter) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let Some(session) = self.session.clone() else {

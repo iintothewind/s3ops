@@ -2,6 +2,32 @@
 
 Newest release first. Before pushing a `vX.Y.Z` tag, add a `## vX.Y.Z — YYYY-MM-DD` section here: the release workflow (`.github/workflows/release.yml`) publishes that section as the GitHub Release text and fails if the section is missing.
 
+## v0.7.0 — 2026-12-27
+
+### Downloads
+
+| Platform | Package |
+|---|---|
+| Windows 10+ x64 | `s3ops-v0.7.0-windows-x86_64.zip`: a single `s3ops.exe`, no runtime to install |
+| Linux x64 (glibc 2.17+, X11 / Wayland) | `s3ops-v0.7.0-linux-x86_64.tar.gz`: binary, `.desktop` entry, icons; `install.sh` installs to `~/.local` |
+| macOS 12+ Apple silicon | `s3ops-v0.7.0-macos-aarch64.zip`: `s3ops.app` |
+
+### Added
+
+- **SFTP accounts.** Browse, search, upload, download, rename, move and delete files on a server over SSH, with the same task queue, bookmarks and settings as for S3. Log in with a password, a private key file (with or without passphrase), or a host from `~/.ssh/config`, including keys held by the SSH agent.
+- **Import from SSH config.** Accounts → "Import from SSH config…" turns hosts of `~/.ssh/config` into accounts. Later changes to that file apply on the next connection.
+- **Host key check.** Servers missing from `~/.ssh/known_hosts` are connected to only after you confirm their fingerprint; a changed key is refused. s3ops never writes to `~/.ssh`.
+- **Resumable SFTP downloads.** A lost connection or a restart continues where the download stopped. Uploads appear under their name only when complete; an interrupted upload starts over.
+
+Not supported for SFTP: jump hosts (`ProxyJump`, `ProxyCommand`), one-time codes, and Copy & Paste (Cut & Paste works).
+
+### Changed
+
+- **Download in the right-click menu** of the file list, for one or several files and folders.
+- The download dialog opens in your home folder instead of Downloads, unless Tools → Options → Download sets another folder.
+- **New app icon** on all platforms.
+- The clipboard is cleared when you switch accounts, so a cut or copied selection can no longer be pasted into a same-named bucket of another account.
+
 ## v0.6.0 — 2026-12-26
 
 ### Downloads

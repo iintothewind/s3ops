@@ -2,7 +2,7 @@
 
 ## 1. Purpose & scope
 
-s3ops is a desktop GUI client for Amazon S3 and S3-compatible object storage, modeled on S3 Browser. It is written in Rust and targets three first-class platforms:
+s3ops is a desktop GUI client for Amazon S3, S3-compatible object storage and SFTP servers, modeled on S3 Browser. It is written in Rust and targets three first-class platforms:
 
 | Platform | Minimum | Architectures | Notes |
 |---|---|---|---|
@@ -10,11 +10,11 @@ s3ops is a desktop GUI client for Amazon S3 and S3-compatible object storage, mo
 | Linux | glibc 2.17+ (e.g. CentOS/RHEL 7, Ubuntu 14.04, Debian 8 or newer) | x86_64 | X11 and Wayland |
 | macOS | macOS 12 | aarch64 (Apple silicon) | |
 
-Storage back ends: AWS S3 (all regions) and S3-compatible endpoints (custom endpoint, path-style addressing).
+Storage back ends: AWS S3 (all regions), S3-compatible endpoints (custom endpoint, path-style addressing) and SFTP over SSH (§3.6).
 
 In scope: account management; read-only bucket browsing and properties; object listing, upload, download, search and web URLs; a transfer queue with parallel, multipart/accelerated uploads and multi-threaded, resumable downloads.
 
-Out of scope: bucket create/delete and any bucket configuration writes, ACL/policy editing, CloudFront, IAM, object versions, mounting as a drive.
+Out of scope: bucket create/delete and any bucket configuration writes, ACL/policy editing, CloudFront, IAM, object versions, mounting as a drive; for SFTP: jump hosts (`ProxyJump`, `ProxyCommand`), one-time codes, copying on the server, changing permissions or owners.
 
 ## 2. Glossary
 
@@ -37,7 +37,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
 
 - **ACC-1 Add account.** Dialog fields:
   - Display name — unique, non-empty.
-  - Account type — `Amazon S3` | `S3 Compatible`.
+  - Account type — `Amazon S3` | `S3 Compatible` | `SFTP (SSH)`; the fields below are for S3, those of SFTP are in SFT-1.
   - Access Key ID.
   - Secret Access Key — masked, with show/hide toggle.
   - Default region — default `us-east-1`.
@@ -79,7 +79,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
 
   AC: bookmarking `p/a/b/c/`, restarting the app and clicking the bookmark lists `p/a/b/c/`; pressing Ctrl+D there again removes it.
 - **FIL-2 Upload.** Toolbar `Upload ▾` → "Files…" / "Folder…", plus drag-and-drop from the OS file manager onto the file list. Uploads go into the current prefix preserving relative folder structure; each file is one task in the queue. AC: uploading folder `a/` containing `b/c.txt` into prefix `p/` creates key `p/a/b/c.txt`.
-- **FIL-3 Download.** Selected files and folders (folders expanded recursively) → choose a local target directory → one task per object, preserving relative paths under the selection root. Folder expansion is paged in the background (tasks appear as pages arrive) so a huge folder never blocks the UI. AC: downloading folder `p/a/` to `D:\x` creates `D:\x\a\b\c.txt`.
+- **FIL-3 Download.** Selected files and folders (folders expanded recursively) → choose a local target directory (the dialog opens in `download.default_dir`) → one task per object, preserving relative paths under the selection root. Folder expansion is paged in the background (tasks appear as pages arrive) so a huge folder never blocks the UI. AC: downloading folder `p/a/` to `D:\x` creates `D:\x\a\b\c.txt`.
 - **FIL-4 Search.** A text box over the file list with two modes:
   - Mode A "filter current listing": instant, case-insensitive substring on the current page.
   - Mode B "recursive search" under the current prefix: server-side listing without delimiter plus client-side match on the key; supports substring and `*`/`?` wildcards; results stream into the table with the full key shown; cancellable; shows count scanned / matched; stops automatically at `general.search_max_results` matches (default 10000, configurable via SET-1) with message "Result limit reached — refine the pattern".
@@ -117,7 +117,7 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
   | `download.ranges_per_file` | 4 | 1–32 |
   | `download.multithread_threshold_mib` | 16 | 1–5120 |
   | `download.chunk_size_mib` | 8 | 1–1024 |
-  | `download.default_dir` | OS Downloads dir | path |
+  | `download.default_dir` | home dir | path |
   | `network.max_retries` | 5 | 0–20 |
   | `network.retry_base_ms` | 1000 | 100–60000 |
   | `network.retry_max_ms` | 30000 | 1000–300000 |
@@ -130,6 +130,23 @@ Each requirement has an ID, a statement and an acceptance criterion (AC). "Confi
   | `general.presign_expiry_s` | 3600 | 1–604800 |
 
   AC: entering `0` for `upload.concurrent_files` disables Save; a saved value survives restart.
+
+### 3.6 SFTP
+
+An SFTP account shows the server's file system instead of buckets. Requirements of §3.1–3.5 apply unless stated otherwise here.
+
+- **SFT-1 Logins.** Three ways to log in, chosen in the Edit Account dialog; every one also has a start folder (default: the home folder):
+  - *User name and password* (host, port, user, password), including servers that ask for the password through keyboard-interactive.
+  - *Private key file* (host, port, user, key file, optional passphrase). Only the path of the key is stored. An encrypted key without a stored passphrase works if the SSH agent holds it.
+  - *Host from `~/.ssh/config`*: only the alias is stored. `HostName`, `Port`, `User`, `IdentityFile`, `IdentitiesOnly`, `IdentityAgent`, `HostKeyAlias`, `Include`, `Host` patterns and simple `Match` blocks are read anew for every connection. Keys come from the SSH agent and the key files.
+
+  Passwords and passphrases are stored as in ACC-6. AC: each login opens the start folder; a wrong password, an encrypted key without passphrase and a host behind a proxy each give a message that names the problem.
+- **SFT-2 Import.** Accounts → "Import from SSH config…" lists the hosts of `~/.ssh/config`; the chosen ones become accounts of the third kind. Hosts that need a proxy are listed but cannot be chosen. AC: an imported host opens without entering anything when `ssh <alias>` does so with a key.
+- **SFT-3 Host keys.** A server's key must be listed in `~/.ssh/known_hosts` or have been accepted in s3ops; otherwise its SHA-256 fingerprint is shown and nothing is sent until the user accepts it. Accepted keys go to s3ops' own `known_hosts` in the data folder; files in `~/.ssh` are never written. A changed or revoked key is refused without a way to click past it. AC: after accepting once, no further prompt; a changed key fails with a message naming the file.
+- **SFT-4 Files.** Listing (paged, FIL-7), filter and recursive search, New folder, Rename, Delete, Properties (size, times, permissions, UID/GID, symlink target). The Storage Class column shows permissions. Rename and Cut & Paste use the server's rename, move folders as a whole and never replace anything. Names may contain any character except `/` and control characters. Symlinks: a link to a folder opens like a folder; recursive search and folder downloads do not descend into linked folders; Delete removes the link, never its target. AC: deleting a folder that contains a link leaves the linked folder intact.
+- **SFT-5 Uploads.** Data goes to a temporary file next to the target, which is renamed when complete. Overwrite keeps the old file's permissions and writes through a symlink. An interrupted upload starts over; Cancel removes the temporary file. AC: the target name never shows a partial file.
+- **SFT-6 Downloads.** One stream per file, several files at once (TRF-4). Resume as in TRF-6, with size and modification time in place of the ETag. AC: a connection lost mid-download continues from the last finished chunk.
+- **SFT-7 Not available for SFTP:** bucket properties, web URLs and presigned URLs, response headers, Copy (Cut works), Transfer Acceleration and the multipart settings. The controls are hidden or disabled.
 
 ## 4. Non-functional requirements
 
@@ -175,8 +192,10 @@ Dialogs:
 
 | Dialog | Opened from | Content |
 |---|---|---|
-| Manage Accounts | Accounts → Manage accounts… (Ctrl+Alt+M) | Table `Account Name | Account Type`; Add / Edit / Delete; Save changes / Cancel |
+| Manage Accounts | Accounts → Manage accounts… (Ctrl+Alt+M) | Table `Account Name | Account Type`; Add / Import from SSH config / Edit / Delete; Save changes / Cancel |
 | Edit Account | Add / Edit in Manage Accounts; Accounts → Add new account… (Ctrl+Alt+N) | ACC-1 fields; Test connection (ACC-5) |
+| Import from SSH config | Accounts → Import from SSH config… | Hosts with address and state; Import / Cancel (SFT-2) |
+| Unknown server | First connection to an SFTP server | Host, key type, SHA-256 fingerprint; Trust and connect / Cancel (SFT-3) |
 | Unlock | First use of a master-password account | Master password field; "Wrong password" on failure |
 | Bucket Properties | Buckets → Properties… (Ctrl+P) | BKT-2 fields, one row each |
 | Web URLs | Files → Generate Web URLs… (Ctrl+U) | URL + Public/Blocked per object; Copy all; Generate presigned URL + expiry |
@@ -192,6 +211,7 @@ Dialogs:
 | Buckets: read-only list, properties | BKT-1, BKT-2, BKT-3 |
 | Files: list, upload, download, search, web URL | FIL-1, FIL-2, FIL-3, FIL-4, FIL-5, FIL-6 |
 | Folder bookmarks | FIL-8 |
+| SFTP: password, private key, `~/.ssh/config` import | SFT-1, SFT-2, SFT-3, SFT-4, SFT-5, SFT-6, SFT-7 |
 | Upload: multiple files, accelerated, parallel | FIL-2, TRF-2, TRF-3, TRF-10 |
 | Download: multi-file queue, multi-threaded, resumable | TRF-4, TRF-5, TRF-6 |
 | Transfer queue, retries, progress, conflicts | TRF-1, TRF-7, TRF-8, TRF-9 |

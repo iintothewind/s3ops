@@ -3,8 +3,10 @@
 //! `S3OPS_TEST_ACCESS_KEY`, `S3OPS_TEST_SECRET_KEY`, `S3OPS_TEST_BUCKET`, `S3OPS_TEST_REGION`.
 
 use s3ops_core::config::{Account, AccountKind, DEFAULT_REGION, Settings};
-use s3ops_core::s3::{Matcher, PropValue, S3Session, UrlStatus};
+use s3ops_core::s3::{PropValue, S3Session, UrlStatus};
 use s3ops_core::secrets::Credentials;
+use s3ops_core::sftp::SshPaths;
+use s3ops_core::storage::Matcher;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
@@ -143,9 +145,9 @@ fn live_upload_multipart_cancel_and_cleanup() {
     settings.network.download_limit_kibps = 4096;
     let mut account = Account::new("live", AccountKind::AmazonS3);
     let creds = Credentials::new(env("S3OPS_TEST_ACCESS_KEY"), env("S3OPS_TEST_SECRET_KEY"));
-    account.secret = SecretRef::Master(seal("pw", &creds).unwrap());
+    account.secret = SecretRef::Master(seal("pw", &creds.clone().into()).unwrap());
     let account_id = account.id;
-    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("data").join("transfers.db")).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("data").join("transfers.db"), SshPaths::default()).unwrap();
     core.send(Command::SetAccount { account, settings });
     core.send(Command::Unlock {
         account_id,
@@ -374,9 +376,9 @@ fn live_copy_move_and_delete() {
     let local = tempfile::Builder::new().prefix("s3ops-test-").tempdir().unwrap();
     let mut account = Account::new("live", AccountKind::AmazonS3);
     let creds = Credentials::new(env("S3OPS_TEST_ACCESS_KEY"), env("S3OPS_TEST_SECRET_KEY"));
-    account.secret = SecretRef::Master(seal("pw", &creds).unwrap());
+    account.secret = SecretRef::Master(seal("pw", &creds.clone().into()).unwrap());
     let account_id = account.id;
-    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("transfers.db")).unwrap();
+    let core = CoreHandle::start(Arc::new(|| {}), &local.path().join("transfers.db"), SshPaths::default()).unwrap();
     core.send(Command::SetAccount {
         account,
         settings: Settings::default(),

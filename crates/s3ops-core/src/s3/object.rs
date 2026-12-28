@@ -38,7 +38,7 @@ pub fn public_url(account: &Account, bucket: &str, region: &str, key: &str) -> S
     match account.kind {
         AccountKind::AmazonS3 if account.path_style => format!("{scheme}://s3.{region}.amazonaws.com/{bucket}/{key}"),
         AccountKind::AmazonS3 => format!("{scheme}://{bucket}.s3.{region}.amazonaws.com/{key}"),
-        AccountKind::S3Compatible => {
+        AccountKind::S3Compatible | AccountKind::Sftp => {
             let base = endpoint_url(account, region).unwrap_or_default();
             if account.path_style {
                 format!("{base}/{bucket}/{key}")
@@ -64,10 +64,13 @@ pub struct UrlInfo {
     pub status: UrlStatus,
 }
 
-/// Raw HeadObject response headers, in response order.
+/// What is known about one object.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectHead {
+    /// Raw HeadObject response headers, in response order; empty for protocols without them.
     pub headers: Vec<(String, String)>,
+    /// Properties tab rows of such protocols.
+    pub(crate) details: Vec<(String, String)>,
 }
 
 impl ObjectHead {
@@ -78,8 +81,11 @@ impl ObjectHead {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Properties tab rows parsed from the headers.
+    /// Properties tab rows, for S3 parsed from the headers.
     pub fn properties(&self, key: &str) -> Vec<(String, String)> {
+        if !self.details.is_empty() {
+            return self.details.clone();
+        }
         let size = self.header("content-length").and_then(|v| v.parse::<u64>().ok());
         let modified = self.header("last-modified").map(|v| {
             DateTime::parse_from_rfc2822(v)
@@ -206,7 +212,10 @@ impl S3Session {
                 )
             })
             .collect();
-        Ok(ObjectHead { headers })
+        Ok(ObjectHead {
+            headers,
+            ..Default::default()
+        })
     }
 
     /// Public URLs of `keys`, each checked with an anonymous HEAD: 200 = public, 403 = not.
@@ -292,6 +301,7 @@ mod tests {
                 ("content-type".into(), "video/mp4".into()),
                 ("X-Amz-Meta-Camera".into(), "front".into()),
             ],
+            ..Default::default()
         };
         let rows = head.properties("a/clip.mp4");
         let get = |k: &str| rows.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());

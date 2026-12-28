@@ -15,17 +15,15 @@ use uuid::Uuid;
 
 use super::body::RateLimiter;
 use super::conflict::{Claims, Conflicts};
-use super::copy::ObjectCopy;
-use super::delete::Deletion;
-use super::download::{Download, part_path};
+use super::job::{DownloadJob, Job, UploadJob};
 use super::journal::{Journal, NewTask, Progress, Stored};
+use super::local::part_path;
 use super::plan::{CopyEntry, DownloadEntry, UploadEntry};
-use super::upload::Upload;
 use super::{
     ConflictChoice, CopyTarget, Failure, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState,
 };
 use crate::events::Event;
-use crate::s3::S3Session;
+use crate::storage::Storage;
 
 pub(crate) type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -34,27 +32,27 @@ const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
 pub(crate) enum Msg {
     /// The active account changed; restored downloads of that account run with this session.
-    Session(Option<Arc<S3Session>>),
+    Session(Option<Arc<dyn Storage>>),
     Enqueue {
-        session: Arc<S3Session>,
+        session: Arc<dyn Storage>,
         bucket: String,
         entries: Vec<UploadEntry>,
     },
     EnqueueDownloads {
-        session: Arc<S3Session>,
+        session: Arc<dyn Storage>,
         bucket: String,
         entries: Vec<DownloadEntry>,
     },
     /// Server-side copies (or moves) within one bucket; the same-bucket rule is checked before.
     EnqueueCopies {
-        session: Arc<S3Session>,
+        session: Arc<dyn Storage>,
         bucket: String,
         entries: Vec<CopyEntry>,
         as_move: bool,
     },
     /// Delete tasks: each key on its own; a folder key ends in `/`.
     EnqueueDeletes {
-        session: Arc<S3Session>,
+        session: Arc<dyn Storage>,
         bucket: String,
         keys: Vec<String>,
     },
@@ -114,7 +112,7 @@ struct Entry {
     info: TaskInfo,
     account_id: Uuid,
     /// Session the task was queued with; `None` for downloads restored from the journal.
-    session: Option<Arc<S3Session>>,
+    session: Option<Arc<dyn Storage>>,
     state: TaskState,
     progress: Arc<AtomicU64>,
     /// `Some` while a worker for this task is alive (it may still be aborting after Pause).
@@ -168,7 +166,7 @@ fn lane(kind: TaskKind) -> usize {
 pub(crate) struct Manager {
     tasks: BTreeMap<TaskId, Entry>,
     lanes: [Lane; 4],
-    active: Option<Arc<S3Session>>,
+    active: Option<Arc<dyn Storage>>,
     next_id: TaskId,
     journal: Option<Journal>,
     claims: Arc<Claims>,
@@ -291,7 +289,7 @@ impl Manager {
         self.emit(Event::TaskState { id, state, error });
     }
 
-    fn configure(&mut self, session: &S3Session) {
+    fn configure(&mut self, session: &dyn Storage) {
         let s = session.settings();
         self.lanes[0].configure(s.upload.concurrent_files, s.network.upload_limit_kibps);
         self.lanes[1].configure(s.download.concurrent_files, s.network.download_limit_kibps);
@@ -300,7 +298,7 @@ impl Manager {
         self.lanes[3].configure(s.upload.concurrent_files, 0);
     }
 
-    fn add(&mut self, info: TaskInfo, session: &Arc<S3Session>, download: Option<Progress>, batch: u64) {
+    fn add(&mut self, info: TaskInfo, session: &Arc<dyn Storage>, download: Option<Progress>, batch: u64) {
         let id = info.id;
         self.log(LogLevel::Info, format!("{:?} {}: Queued", info.kind, info.key));
         self.emit(Event::TaskAdded(info.clone()));
@@ -325,7 +323,7 @@ impl Manager {
         match msg {
             Msg::Session(session) => {
                 if let Some(s) = &session {
-                    self.configure(s);
+                    self.configure(&**s);
                 }
                 self.active = session;
             }
@@ -334,7 +332,7 @@ impl Manager {
                 bucket,
                 entries,
             } => {
-                self.configure(&session);
+                self.configure(&*session);
                 let batch = self.take_batch();
                 for e in entries {
                     self.claims.claim_key(&bucket, &e.key);
@@ -355,7 +353,7 @@ impl Manager {
                 bucket,
                 entries,
             } => {
-                self.configure(&session);
+                self.configure(&*session);
                 let batch = self.take_batch();
                 for e in entries {
                     self.enqueue_download(&session, &bucket, e, batch);
@@ -367,7 +365,7 @@ impl Manager {
                 entries,
                 as_move,
             } => {
-                self.configure(&session);
+                self.configure(&*session);
                 let batch = self.take_batch();
                 let kind = if as_move { TaskKind::Move } else { TaskKind::Copy };
                 for e in entries {
@@ -387,7 +385,7 @@ impl Manager {
                 }
             }
             Msg::EnqueueDeletes { session, bucket, keys } => {
-                self.configure(&session);
+                self.configure(&*session);
                 let batch = self.take_batch();
                 for key in keys {
                     let info = TaskInfo {
@@ -559,7 +557,7 @@ impl Manager {
         id
     }
 
-    fn enqueue_download(&mut self, session: &Arc<S3Session>, bucket: &str, e: DownloadEntry, batch: u64) {
+    fn enqueue_download(&mut self, session: &Arc<dyn Storage>, bucket: &str, e: DownloadEntry, batch: u64) {
         // Two tasks writing one file would corrupt it.
         if !self.claims.claim_path(&e.path) {
             self.log(
@@ -673,7 +671,7 @@ impl Manager {
 
     /// The session a task runs with: the active one when it belongs to the task's account (so
     /// edited keys apply), else the one it was queued with.
-    fn session_for(&self, entry: &Entry) -> Option<Arc<S3Session>> {
+    fn session_for(&self, entry: &Entry) -> Option<Arc<dyn Storage>> {
         self.active
             .clone()
             .filter(|s| s.account().id == entry.account_id)
@@ -705,79 +703,55 @@ impl Manager {
         };
         entry.samples.clear();
         let key = entry.info.key.clone();
-        let warn: Box<dyn Fn(String) + Send + Sync> = Box::new(move |message| {
+        let warn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |message| {
             sink(Event::Log {
                 level: LogLevel::Warn,
                 message: format!("{key}: {message}"),
             })
         });
-        match entry.info.kind {
-            TaskKind::Copy | TaskKind::Move => {
-                entry.progress.store(0, Ordering::Relaxed);
-                let copy = ObjectCopy {
-                    session,
-                    task: entry.info.clone(),
-                    progress: entry.progress.clone(),
-                    cancel: token,
-                    warn,
-                };
-                tokio::spawn(async move {
-                    let result = copy.run().await;
-                    let _ = tx.send(Msg::Finished { id, result });
-                });
+        let kind = entry.info.kind;
+        // Delete progress counts deleted objects and survives Pause/Resume; a download goes on
+        // from the chunks it has; everything else starts over.
+        match (kind, &entry.download) {
+            (TaskKind::Delete, _) => {}
+            (_, Some(state)) => {
+                let done = state.lock().expect("download state poisoned").done_bytes();
+                entry.progress.store(done, Ordering::Relaxed);
             }
-            TaskKind::Delete => {
-                // Progress counts deleted objects and survives Pause/Resume: never reset it here.
-                let deletion = Deletion {
-                    session,
-                    task: entry.info.clone(),
-                    progress: entry.progress.clone(),
-                    cancel: token,
-                    warn,
-                };
-                tokio::spawn(async move {
-                    let result = deletion.run().await;
-                    let _ = tx.send(Msg::Finished { id, result });
-                });
-            }
-            TaskKind::Upload | TaskKind::Download => match &entry.download {
-                None => {
-                    entry.progress.store(0, Ordering::Relaxed);
-                    let upload = Upload {
-                        session,
-                        task: entry.info.clone(),
-                        progress: entry.progress.clone(),
-                        limiter,
-                        cancel: token,
-                        warn: warn.into(),
-                        conflicts,
-                    };
-                    tokio::spawn(async move {
-                        let result = upload.run().await;
-                        let _ = tx.send(Msg::Finished { id, result });
-                    });
-                }
-                Some(state) => {
-                    let done = state.lock().expect("download state poisoned").done_bytes();
-                    entry.progress.store(done, Ordering::Relaxed);
-                    let download = Download {
-                        session,
-                        task: entry.info.clone(),
-                        progress: entry.progress.clone(),
-                        limiter,
-                        cancel: token,
-                        warn,
-                        state: state.clone(),
-                        journal,
-                        conflicts,
-                    };
-                    tokio::spawn(async move {
-                        let result = download.run().await;
-                        let _ = tx.send(Msg::Finished { id, result });
-                    });
-                }
-            },
+            (_, None) => entry.progress.store(0, Ordering::Relaxed),
         }
+        let job = Job {
+            task: entry.info.clone(),
+            progress: entry.progress.clone(),
+            cancel: token,
+            warn,
+        };
+        let download = entry.download.clone();
+        tokio::spawn(async move {
+            let result = match (kind, download) {
+                (TaskKind::Copy | TaskKind::Move, _) => session.copy(job).await,
+                (TaskKind::Delete, _) => session.delete(job).await,
+                (TaskKind::Upload | TaskKind::Download, None) => {
+                    let job = UploadJob {
+                        job,
+                        limiter,
+                        conflicts,
+                    };
+                    session.upload(job).await
+                }
+                (TaskKind::Upload | TaskKind::Download, Some(state)) => {
+                    let job = DownloadJob {
+                        job,
+                        limiter,
+                        conflicts,
+                        state,
+                        journal,
+                    };
+                    session.download(job).await
+                }
+            };
+            let _ = tx.send(Msg::Finished { id, result });
+        });
         self.set_state(id, TaskState::Running, None);
     }
 

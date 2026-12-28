@@ -7,8 +7,10 @@ use uuid::Uuid;
 
 use crate::config::{Account, Settings};
 use crate::redact::SecretString;
-use crate::s3::{BucketInfo, ObjectHead, Page, PropValue, SearchChunk, UrlInfo};
-use crate::secrets::Credentials;
+use crate::s3::{ObjectHead, PropValue, UrlInfo};
+use crate::secrets::Secret;
+use crate::sftp::HostKey;
+use crate::storage::{BucketInfo, Page, SearchChunk};
 use crate::transfer::{ConflictChoice, LogLevel, TaskAction, TaskAllAction, TaskId, TaskInfo, TaskKind, TaskState};
 
 /// Correlates a request with its response; the GUI drops responses whose id is stale.
@@ -100,10 +102,10 @@ pub enum Command {
         bucket: String,
         keys: Vec<String>,
     },
-    /// Create folder `key` (ends in `/`, built by `s3::folder_key`) and missing ancestors; answered by `FolderCreated`.
+    /// Create folder `key` (ends in `/`, built by `storage::folder_key`) and missing ancestors; answered by `FolderCreated`.
     CreateFolder { bucket: String, key: String },
     /// Rename item `key` (object or folder prefix ending in `/`) to the single-segment name `name`
-    /// (`s3::renamed_key`); a server-side move of every object involved. Answered by `Renamed`.
+    /// (`storage::renamed_key`); on S3 a server-side move of every object involved. Answered by `Renamed`.
     Rename { bucket: String, key: String, name: String },
     /// Answer to `Event::ConflictPrompt` (TRF-9); `apply_all` answers the rest of its batch.
     ResolveConflict {
@@ -118,13 +120,16 @@ pub enum Command {
         action: TaskAction,
     },
     TaskCtlAll(TaskAllAction),
-    /// ListBuckets with unsaved dialog values (ACC-5). `credentials: None` uses the stored keys
+    /// ListBuckets with unsaved dialog values (ACC-5). `secret: None` uses the stored secret
     /// of an already unlocked or keyring-backed account.
+    /// The user vouches for the key of an `UnknownHostKey` event. Takes effect before commands
+    /// sent after it.
+    TrustHostKey(HostKey),
     TestConnection {
         req_id: ReqId,
         account: Account,
         settings: Settings,
-        credentials: Option<Credentials>,
+        secret: Option<Secret>,
     },
 }
 
@@ -169,6 +174,12 @@ pub enum Event {
         req_id: ReqId,
         result: Result<String, String>,
     },
+    /// A server presented a key nobody has vouched for: the request that connected (`test`:
+    /// TestConnection, else ListBuckets) failed and can be sent again after `TrustHostKey`.
+    UnknownHostKey {
+        key: HostKey,
+        test: bool,
+    },
     /// `Ok` carries the number of buckets seen.
     ConnectionTested {
         req_id: ReqId,
@@ -199,7 +210,8 @@ pub enum Event {
     TasksRemoved(Vec<TaskId>),
     /// `Ok(true)` = created, `Ok(false)` = already existed (nothing written).
     FolderCreated { bucket: String, key: String, result: Result<bool, String> },
-    /// `key` renamed; on success the move tasks run in the transfer manager and refresh the listing.
+    /// `key` renamed; without a native rename the move tasks run in the transfer manager and
+    /// refresh the listing.
     Renamed { bucket: String, key: String, result: Result<(), String> },
     Log {
         level: LogLevel,

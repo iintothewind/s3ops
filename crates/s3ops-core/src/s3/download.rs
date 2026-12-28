@@ -1,9 +1,8 @@
 //! One download task (FIL-3, TRF-5, TRF-6): HeadObject, a pre-allocated `.s3ops-part` file,
 //! ranged GETs with `If-Match` written in place, journaled chunks, then a rename.
 
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,16 +11,14 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
-use super::body::RateLimiter;
-use super::conflict::Conflicts;
-use super::journal::{Journal, Progress};
-use super::plan::{chunk_size, parts};
-use super::retry::{backoff, is_retryable, with_retry};
-use super::{ConflictChoice, Failure, TaskId, TaskInfo};
+use super::retry::{is_retryable, sdk_failure, with_retry};
+use super::{S3Session, s3_error};
 use crate::config::{NetworkSettings, Settings};
-use crate::s3::S3Session;
+use crate::transfer::local::{blocking, finish, part_path, replaceable};
+use crate::transfer::{
+    DownloadJob, Failure, Journal, Progress, RateLimiter, TaskId, backoff, chunk_size, parts,
+};
 
 /// Received data is written to disk in pieces of at most this size, so a running range never
 /// buffers more than this (NFR-3).
@@ -29,24 +26,9 @@ const WRITE_BUF: usize = 1 << 20;
 /// Server-side changes tolerated during one run before the task fails.
 const MAX_RESTARTS: u32 = 3;
 
-/// `<target>.s3ops-part`, the file a download is written to until it completes.
-pub(crate) fn part_path(target: &Path) -> PathBuf {
-    let mut name = OsString::from(target.as_os_str());
-    name.push(".s3ops-part");
-    PathBuf::from(name)
-}
-
 pub(super) struct Download {
     pub session: Arc<S3Session>,
-    pub task: TaskInfo,
-    pub progress: Arc<AtomicU64>,
-    pub limiter: Option<Arc<RateLimiter>>,
-    pub cancel: CancellationToken,
-    pub warn: Box<dyn Fn(String) + Send + Sync>,
-    /// Shared with the manager; survives Pause/Resume within a session.
-    pub state: Arc<Mutex<Progress>>,
-    pub journal: Option<Journal>,
-    pub conflicts: Conflicts,
+    pub job: DownloadJob,
 }
 
 /// Why fetching the chunks stopped.
@@ -64,45 +46,20 @@ impl From<Failure> for Stop {
 
 impl Download {
     pub async fn run(mut self) -> Result<(), Failure> {
-        let cancel = self.cancel.clone();
+        let cancel = self.job.cancel.clone();
         tokio::select! {
             () = cancel.cancelled() => Err(Failure::Cancelled),
             r = self.transfer() => r,
         }
     }
 
-    /// TRF-9: an existing target is overwritten, skipped or the download renamed, as answered.
-    /// Returns whether the target may be replaced.
-    async fn resolve_conflict(&mut self) -> Result<bool, Failure> {
-        let target = self.task.local_path.clone();
-        if !exists(&target).await? {
-            return Ok(false);
-        }
-        match self.conflicts.ask(target.display().to_string()).await? {
-            ConflictChoice::Overwrite => Ok(true),
-            ConflictChoice::Skip => Err(Failure::Skipped(format!("{} already exists", target.display()))),
-            ConflictChoice::Rename => {
-                let renamed = self.conflicts.rename_path(&target).await?;
-                // Partial data of a resumed download moves along.
-                let (from, to) = (part_path(&target), part_path(&renamed));
-                blocking(move || match std::fs::rename(&from, &to) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                })
-                .await?;
-                self.task.local_path = renamed;
-                Ok(false)
-            }
-        }
-    }
-
     async fn transfer(&mut self) -> Result<(), Failure> {
-        let overwrite = self.resolve_conflict().await?;
-        let target = self.task.local_path.clone();
+        let overwrite = replaceable(&mut self.job).await?;
+        let target = self.job.task.local_path.clone();
         let settings = self.session.settings().clone();
         let client = self
             .session
-            .bucket_client(&self.task.bucket)
+            .bucket_client(&self.job.task.bucket)
             .await
             .map_err(Failure::error)?;
         let part = part_path(&target);
@@ -112,8 +69,8 @@ impl Download {
                 || {
                     client
                         .head_object()
-                        .bucket(&self.task.bucket)
-                        .key(&self.task.key)
+                        .bucket(&self.job.task.bucket)
+                        .key(&self.job.task.key)
                         .send()
                 },
                 |_| {},
@@ -125,11 +82,11 @@ impl Download {
             match self.fetch_chunks(&client, file, &settings).await {
                 Ok(()) => return finish(part, target, overwrite).await,
                 Err(Stop::Changed) => {
-                    (self.warn)(format!(
+                    (self.job.warn)(format!(
                         "{} changed on the server during the download; restarting from zero",
-                        self.task.key
+                        self.job.task.key
                     ));
-                    *self.state.lock().expect("download state poisoned") = Progress::default();
+                    *self.job.state.lock().expect("download state poisoned") = Progress::default();
                 }
                 Err(Stop::Failed(f)) => return Err(f),
             }
@@ -146,7 +103,7 @@ impl Download {
         etag: Option<String>,
         settings: &Settings,
     ) -> Result<Arc<File>, Failure> {
-        let previous = self.state.lock().expect("download state poisoned").clone();
+        let previous = self.job.state.lock().expect("download state poisoned").clone();
         let on_disk = {
             let part = part.to_owned();
             blocking(move || Ok(std::fs::metadata(&part).ok().map(|m| m.len()))).await?
@@ -158,7 +115,7 @@ impl Download {
             } else {
                 "lost its partial file"
             };
-            (self.warn)(format!("{} {why}; downloading from zero", self.task.key));
+            (self.job.warn)(format!("{} {why}; downloading from zero", self.job.task.key));
         }
         let file = {
             let part = part.to_owned();
@@ -186,18 +143,18 @@ impl Download {
                 ),
                 done: Default::default(),
             };
-            if let Some(j) = &self.journal {
-                j.begin(self.task.id, &fresh);
+            if let Some(j) = &self.job.journal {
+                j.begin(self.job.task.id, &fresh);
             }
-            *self.state.lock().expect("download state poisoned") = fresh;
+            *self.job.state.lock().expect("download state poisoned") = fresh;
         }
-        let done = self.state.lock().expect("download state poisoned").done_bytes();
-        self.progress.store(done, Ordering::Relaxed);
+        let done = self.job.state.lock().expect("download state poisoned").done_bytes();
+        self.job.progress.store(done, Ordering::Relaxed);
         Ok(Arc::new(file))
     }
 
     async fn fetch_chunks(&self, client: &Client, file: Arc<File>, settings: &Settings) -> Result<(), Stop> {
-        let state = self.state.lock().expect("download state poisoned").clone();
+        let state = self.job.state.lock().expect("download state poisoned").clone();
         let permits = Arc::new(Semaphore::new(settings.download.ranges_per_file.max(1) as usize));
         let mut jobs = JoinSet::new();
         for (idx, (offset, len)) in parts(state.size, state.chunk_size).into_iter().enumerate() {
@@ -207,17 +164,17 @@ impl Download {
             }
             let chunk = Chunk {
                 client: client.clone(),
-                bucket: self.task.bucket.clone(),
-                key: self.task.key.clone(),
+                bucket: self.job.task.bucket.clone(),
+                key: self.job.task.key.clone(),
                 etag: state.etag.clone(),
                 file: file.clone(),
                 offset,
                 len,
-                progress: self.progress.clone(),
-                limiter: self.limiter.clone(),
+                progress: self.job.progress.clone(),
+                limiter: self.job.limiter.clone(),
                 net: settings.network.clone(),
             };
-            let (task_id, done, journal) = (self.task.id, self.state.clone(), self.journal.clone());
+            let (task_id, done, journal) = (self.job.task.id, self.job.state.clone(), self.job.journal.clone());
             let permits = permits.clone();
             jobs.spawn(async move {
                 let _permit = permits.acquire_owned().await.expect("semaphore is never closed");
@@ -353,33 +310,8 @@ fn classify(err: SdkError<GetObjectError>) -> Attempt {
         return Attempt::Stop(Stop::Changed);
     }
     if is_retryable(&err) {
-        Attempt::Retry(crate::s3::s3_error(err).to_string())
+        Attempt::Retry(s3_error(err).to_string())
     } else {
-        Attempt::Stop(Stop::Failed(Failure::sdk(err)))
+        Attempt::Stop(Stop::Failed(sdk_failure(err)))
     }
-}
-
-/// Moves the finished part file into place (replacing the target when Overwrite was chosen),
-/// unless something appeared there meanwhile.
-async fn finish(part: PathBuf, target: PathBuf, overwrite: bool) -> Result<(), Failure> {
-    blocking(move || {
-        if !overwrite && target.try_exists()? {
-            return Ok(Err(Failure::Skipped(format!("{} already exists", target.display()))));
-        }
-        std::fs::rename(&part, &target)?;
-        Ok(Ok(()))
-    })
-    .await?
-}
-
-async fn exists(path: &Path) -> Result<bool, Failure> {
-    let path = path.to_owned();
-    blocking(move || path.try_exists()).await
-}
-
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T, Failure> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(Failure::error)?
-        .map_err(|e| Failure::Error(format!("local file error: {e}")))
 }
